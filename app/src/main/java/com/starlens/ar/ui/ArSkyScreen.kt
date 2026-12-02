@@ -694,14 +694,19 @@ fun ArSkyScreen(
                         }
 
                         selectedStar?.let { ps ->
+                            val idTag = if (ps.star.hipId > 0 && !ps.star.tycId.startsWith("HIP")) {
+                                "${ps.star.tycId} · HIP ${ps.star.hipId}"
+                            } else {
+                                ps.star.tycId
+                            }
                             Text(
-                                text = "所属星座：${ps.constellationNameZh}  |  视星等：${"%.2f".format(ps.star.magnitude)}  |  编号：HIP ${ps.star.hipId}",
+                                text = "所属星座：${ps.constellationNameZh}  |  视星等：${"%.2f".format(ps.star.magnitude)}  |  $idTag",
                                 color = accentColor,
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.Medium
                             )
                             Text(
-                                text = "光谱：${ps.star.spectralLabel}  |  赤经 ${"%.2f".format(ps.star.raHours)}h 赤纬 ${"%+.1f°".format(ps.star.decDeg)}  |  仰角 ${"%+.1f°".format(ps.altitudeDeg)}",
+                                text = "色温光谱：${ps.star.spectralLabel}  |  赤经 ${"%.2f".format(ps.star.raHours)}h 赤纬 ${"%+.1f°".format(ps.star.decDeg)}  |  仰角 ${"%+.1f°".format(ps.altitudeDeg)}",
                                 color = Color.White.copy(alpha = 0.85f),
                                 fontSize = 12.sp
                             )

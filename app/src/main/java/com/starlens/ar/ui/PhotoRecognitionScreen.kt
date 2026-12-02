@@ -169,7 +169,7 @@ fun PhotoRecognitionScreen(
                         color = Color.White
                     )
                     Text(
-                        text = "全天88星座 · 5000+恒星四边形盲解 · 自动滤除噪斑与亮线",
+                        text = "内置 32.8 万颗 Tycho-2 星表 (V≤10.0) · Roman87 精确星座边界 · 抗云雾盲解",
                         fontSize = 12.sp,
                         color = Color.White.copy(alpha = 0.72f)
                     )
@@ -379,7 +379,7 @@ fun PhotoRecognitionScreen(
 
                         if (res.isSolved) {
                             Text(
-                                text = "天球中心 (J2000)：赤经 RA ${"%.2f".format(res.centerRaHours)}h · 赤纬 Dec ${"%+.2f°".format(res.centerDecDeg)} · 有效点源星像 ${res.detectedBlobCount} 颗",
+                                text = "天球中心 (J2000)：RA ${"%.2f".format(res.centerRaHours)}h · Dec ${"%+.2f°".format(res.centerDecDeg)} · Tycho-2 检索深度 V≤${"%.1f".format(res.catalogDepthMag)} · 点源 ${res.detectedBlobCount} 颗",
                                 fontSize = 12.sp,
                                 color = Color.White.copy(alpha = 0.68f)
                             )
@@ -486,19 +486,24 @@ fun PhotoRecognitionScreen(
                                 )
                                 Spacer(Modifier.width(10.dp))
                                 Column {
-                                    val enPart = if (item.star.nameEn.isNotBlank() && item.star.nameEn != item.star.bayer) {
-                                        " · ${item.star.nameEn} (${item.star.bayer})"
-                                    } else {
-                                        " (${item.star.bayer})"
+                                    val titleLine = buildString {
+                                        append(item.star.nameZh)
+                                        if (item.star.nameEn.isNotBlank() && item.star.nameEn != item.star.nameZh) {
+                                            append(" · ").append(item.star.nameEn)
+                                        }
+                                        if (item.star.bayer.isNotBlank() && item.star.bayer != item.star.nameZh && item.star.bayer != item.star.tycId) {
+                                            append(" (").append(item.star.bayer).append(")")
+                                        }
                                     }
                                     Text(
-                                        text = "${item.star.nameZh}$enPart",
+                                        text = titleLine,
                                         fontSize = 14.sp,
                                         fontWeight = FontWeight.Bold,
                                         color = Color.White
                                     )
+                                    val codeBadge = if (item.star.hasTraditionalChineseName) "${item.star.tycId} · " else ""
                                     Text(
-                                        text = "视星等 ${"%.2f".format(item.star.magnitude)} · ${item.star.spectralLabel} · 误差 ${"%.1f".format(item.pixelErrorPx)}px",
+                                        text = "${codeBadge}视星等 ${"%.2f".format(item.star.magnitude)} · ${item.star.spectralLabel} · 偏差 ${"%.1f".format(item.pixelErrorPx)}px",
                                         fontSize = 11.sp,
                                         color = Color.White.copy(alpha = 0.72f)
                                     )
@@ -842,17 +847,19 @@ private fun ZoomableAnnotatedStarPhotoCard(
                         }
                     }
 
-                    // 3. Draw Identified Stars (Selected & Brightest first so Smart Label Placement prioritizes key stars!)
+                    // 3. Draw Identified Stars (Selected -> Named Bright -> Faint Tycho-2 so Smart Label Placement prioritizes named stars!)
                     val orderedStars = result.identifiedStars.sortedWith(
                         compareByDescending<IdentifiedPhotoStar> { it.star.id == highlightedStarId }
+                            .thenByDescending { it.star.hasTraditionalChineseName && it.star.magnitude <= 4.5f }
                             .thenBy { it.star.magnitude }
                     )
 
-                    // Progressive magnitude depth for labels as user zooms in!
+                    // Progressive magnitude depth for labels as user zooms in (revealing TYC codes at high zoom!)
                     val labelMagCutoff = when {
-                        zoomScale >= 3.5f -> 6.2f
-                        zoomScale >= 2.0f -> 5.3f
-                        zoomScale >= 1.35f -> 4.6f
+                        zoomScale >= 4.2f -> 9.8f
+                        zoomScale >= 2.8f -> 7.6f
+                        zoomScale >= 1.8f -> 5.8f
+                        zoomScale >= 1.3f -> 4.7f
                         else -> 3.9f
                     }
 
@@ -861,7 +868,7 @@ private fun ZoomableAnnotatedStarPhotoCard(
                             highlightedConstellationId == item.constellation.id
                         val isHighlighted = item.star.id == highlightedStarId
 
-                        if (!showAllStarRings && item.star.magnitude > 4.2f && !isHighlighted) continue
+                        if (!showAllStarRings && item.star.magnitude > 4.5f && !isHighlighted) continue
 
                         val pos = toScreen(item.normX, item.normY)
                         if (pos.x !in -24f..(w + 24f) || pos.y !in -24f..(h + 24f)) continue
@@ -869,14 +876,16 @@ private fun ZoomableAnnotatedStarPhotoCard(
                         val ringRadius = when {
                             isHighlighted -> 13.dp.toPx()
                             item.star.magnitude <= 2.2f -> 9.dp.toPx()
-                            item.star.magnitude <= 3.8f -> 6.8.dp.toPx()
-                            else -> 5.0.dp.toPx()
+                            item.star.magnitude <= 4.0f -> 6.8.dp.toPx()
+                            item.star.magnitude <= 6.2f -> 5.0.dp.toPx()
+                            else -> 3.8.dp.toPx()
                         }
                         val ringAlpha = when {
                             isHighlighted -> 1f
                             !isConstMatch -> 0.25f
-                            item.star.magnitude <= 3.8f -> 0.92f
-                            else -> 0.68f
+                            item.star.magnitude <= 4.0f -> 0.92f
+                            item.star.magnitude <= 6.5f -> 0.70f
+                            else -> 0.48f
                         }
                         val ringCol = if (isHighlighted) goldColor else accentColor.copy(alpha = ringAlpha)
 
@@ -884,16 +893,21 @@ private fun ZoomableAnnotatedStarPhotoCard(
                             color = ringCol,
                             radius = ringRadius,
                             center = pos,
-                            style = Stroke(width = if (isHighlighted) 2.5.dp.toPx() else 1.4.dp.toPx())
+                            style = Stroke(width = if (isHighlighted) 2.5.dp.toPx() else 1.3.dp.toPx())
                         )
 
-                        // Reserve the star circle itself so text labels don't draw on top of bright star cores
                         occupiedRects.add(
                             RectF(pos.x - ringRadius, pos.y - ringRadius, pos.x + ringRadius, pos.y + ringRadius)
                         )
 
-                        val eligibleForLabel = isHighlighted ||
-                            (showStarLabels && isConstMatch && item.star.magnitude <= labelMagCutoff)
+                        // At 1x~2.5x zoom, label traditional named stars; at >=2.8x zoom or highlighted, also label pure TYC deep-sky stars!
+                        val allowPureTycLabel = zoomScale >= 2.8f || isHighlighted
+                        val eligibleForLabel = isHighlighted || (
+                            showStarLabels &&
+                            isConstMatch &&
+                            item.star.magnitude <= labelMagCutoff &&
+                            (item.star.hasTraditionalChineseName || allowPureTycLabel)
+                        )
                         if (!eligibleForLabel) continue
 
                         val cleanStarName = item.star.nameZh.substringBefore("(")

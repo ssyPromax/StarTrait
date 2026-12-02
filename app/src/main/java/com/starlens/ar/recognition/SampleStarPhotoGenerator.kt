@@ -3,6 +3,7 @@ package com.starlens.ar.recognition
 import android.graphics.Bitmap
 import com.starlens.ar.astronomy.StarCatalog
 import com.starlens.ar.astronomy.StarEntry
+import com.starlens.ar.astronomy.Tycho2Catalog
 import com.starlens.ar.astronomy.Vec3
 import kotlin.math.*
 import kotlin.random.Random
@@ -61,6 +62,15 @@ object SampleStarPhotoGenerator {
             centerDecDeg = 54.0,
             horizontalFovDeg = 46.0,
             rollDeg = 18.0
+        ),
+        SamplePreset(
+            id = "lyra_tycho_deep",
+            title = "天琴座长焦深空星野 (Tycho-2)",
+            subtitle = "长焦 16° · 含织女星、渐台二、渐台三及数十颗 6~8 等 TYC 深空星",
+            centerRaHours = 18.78,
+            centerDecDeg = 36.2,
+            horizontalFovDeg = 16.0,
+            rollDeg = -15.0
         )
     )
 
@@ -125,9 +135,15 @@ object SampleStarPhotoGenerator {
             drawGaussianStar(pixels, width, height, fx, fy, sigma = 1.05f, peak = peak, rTint = 0.92f, gTint = 0.95f, bTint = 1.0f)
         }
 
-        // 4. Project real Hipparcos stars (down to Vmag 5.5) onto the sensor with realistic PSF & B-V spectral color
-        for (star in StarCatalog.allStars) {
-            if (star.magnitude > 5.5f) break
+        // 4. Project real Tycho-2 stars inside camera cone (down to Vmag 7.2 for narrow FOV, 5.8 for wide FOV)
+        val sampleMagDepth = if (preset.horizontalFovDeg < 22.0) 7.6f else 5.8f
+        val coneStars = Tycho2Catalog.queryCone(
+            centerJ2000 = forward,
+            radiusDeg = preset.horizontalFovDeg * 0.80,
+            maxMag = sampleMagDepth,
+            maxResults = 1500
+        )
+        for (star in coneStars) {
             val cz = star.j2000Vec.dot(forward)
             if (cz <= 0.15) continue
             val xEast = (star.j2000Vec.dot(camEast) / cz) * focalPx
@@ -137,10 +153,10 @@ object SampleStarPhotoGenerator {
             if (px < 10f || px >= width - 10f || py < 10f || py >= height - 10f) continue
 
             val (rTint, gTint, bTint) = starRgbTint(star)
-            val magClamped = star.magnitude.coerceIn(-1.5f, 5.6f)
-            val fluxFactor = 10.0.pow((-0.28 * (magClamped - 2.4)).toDouble()).toFloat()
-            val sigma = (1.15f + 0.45f * max(0f, 3.4f - magClamped)).coerceIn(1.05f, 3.2f)
-            val peak = (145f * fluxFactor).coerceIn(28f, 380f)
+            val magClamped = star.magnitude.coerceIn(-1.5f, 7.8f)
+            val fluxFactor = 10.0.pow((-0.26 * (magClamped - 2.4)).toDouble()).toFloat()
+            val sigma = (1.10f + 0.45f * max(0f, 3.4f - magClamped)).coerceIn(0.95f, 3.2f)
+            val peak = (145f * fluxFactor).coerceIn(18f, 380f)
 
             drawGaussianStar(pixels, width, height, px, py, sigma, peak, rTint, gTint, bTint)
         }

@@ -30,7 +30,6 @@ data class Vec3(
         return if (n < 1e-12) Vec3(0.0, 0.0, 1.0) else Vec3(x / n, y / n, z / n)
     }
 
-    /** Angular separation in degrees between two vectors. */
     fun angularSeparationDeg(other: Vec3): Double {
         val c = (this.normalized().dot(other.normalized())).coerceIn(-1.0, 1.0)
         return Math.toDegrees(acos(c))
@@ -59,10 +58,11 @@ data class Vec3(
 }
 
 /**
- * Hipparcos catalog star entry (down to Vmag 6.0 across all 88 IAU constellations).
+ * Tycho-2 / Hipparcos unified star entry (covering 327,962 stars down to Vmag 10.0 across all 88 IAU constellations).
  */
 data class StarEntry(
     val id: String,
+    val tycId: String,
     val hipId: Int,
     val nameZh: String,
     val nameEn: String,
@@ -71,28 +71,45 @@ data class StarEntry(
     val raHours: Double,
     val decDeg: Double,
     val magnitude: Float,
-    val bvColorIndex: Float = 0.1f
+    val bvColorIndex: Float = 0.2f
 ) {
     val j2000Vec: Vec3 = Vec3.fromRaDec(raHours, decDeg)
 
-    /** True if this star has a traditional Chinese star-official name or proper/Bayer designation rather than generic HIP. */
-    val isNamedBrightStar: Boolean
-        get() = !nameZh.contains("HIP") || magnitude <= 4.5f
+    /** True if this star has a traditional Chinese asterism/star name (e.g. 织女星, 天船三, 候增三) rather than pure TYC catalog code. */
+    val hasTraditionalChineseName: Boolean
+        get() = nameZh.isNotBlank() && !nameZh.startsWith("TYC ") && !nameZh.startsWith("HIP ")
 
     val displayColor: Color
         get() = bvToColor(bvColorIndex)
 
-    val spectralLabel: String
-        get() = when {
-            bvColorIndex < -0.15f -> "O/B型 蓝白恒星"
-            bvColorIndex < 0.15f -> "A型 白色恒星"
-            bvColorIndex < 0.45f -> "F型 黄白恒星"
-            bvColorIndex < 0.85f -> "G型 黄色恒星"
-            bvColorIndex < 1.35f -> "K型 橙色恒星"
-            else -> "M型 红巨星/超巨星"
+    /** Ballesteros effective temperature in Kelvin from Johnson B-V color index (matching StarTools photometry). */
+    val colorTemperatureK: Int
+        get() = bvToTemperatureK(bvColorIndex)
+
+    val spectralClass: String
+        get() {
+            val t = colorTemperatureK
+            return when {
+                t >= 30000 -> "O"
+                t >= 10000 -> "B"
+                t >= 7500 -> "A"
+                t >= 6000 -> "F"
+                t >= 5200 -> "G"
+                t >= 3700 -> "K"
+                else -> "M"
+            }
         }
 
+    val spectralLabel: String
+        get() = "${spectralClass}型 ≈ ${colorTemperatureK}K"
+
     companion object {
+        fun bvToTemperatureK(bvRaw: Float): Int {
+            val bv = bvRaw.coerceIn(-0.4f, 2.2f).toDouble()
+            val temp = 4600.0 * (1.0 / (0.92 * bv + 1.7) + 1.0 / (0.92 * bv + 0.62))
+            return temp.roundToInt().coerceIn(1800, 40000)
+        }
+
         fun bvToColor(bv: Float): Color {
             return when {
                 bv < -0.15f -> Color(0xFFAECBFF)
@@ -107,7 +124,7 @@ data class StarEntry(
 }
 
 /**
- * Official IAU Constellation (all 88 constellations supported) with celestial line segments in J2000.
+ * Official IAU Constellation (all 88 constellations) with Stellarium skyculture stick-figure segments.
  */
 data class Constellation(
     val id: String,
@@ -118,7 +135,7 @@ data class Constellation(
     val centerDecDeg: Double,
     val season: String,
     val description: String,
-    val lineSegmentsRadec: List<DoubleArray> // Each entry: [ra1Hours, dec1Deg, ra2Hours, dec2Deg]
+    val lineSegmentsRadec: List<DoubleArray>
 ) {
     val centerJ2000: Vec3 = Vec3.fromRaDec(centerRaHours, centerDecDeg)
 
