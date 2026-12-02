@@ -66,7 +66,8 @@ fun ArSkyScreen(
     onToggleNightRedMode: () -> Unit,
     onSelectObserverLocation: (ObserverLocation) -> Unit,
     onCapturedPhotoForSolve: (Bitmap) -> Unit,
-    onNavigateToPhotoRecognition: () -> Unit
+    onNavigateToPhotoRecognition: () -> Unit,
+    onManualCheckUpdate: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -537,12 +538,22 @@ fun ArSkyScreen(
                         }
                         IconButton(
                             onClick = onToggleNightRedMode,
-                            modifier = Modifier.size(36.dp)
+                            modifier = Modifier.size(34.dp)
                         ) {
                             Icon(
                                 Icons.Default.RemoveRedEye,
                                 contentDescription = "红光护眼",
                                 tint = if (nightRedMode) Color(0xFFFF5252) else Color.White.copy(alpha = 0.8f)
+                            )
+                        }
+                        IconButton(
+                            onClick = onManualCheckUpdate,
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.SystemUpdate,
+                                contentDescription = "检查 GitHub 更新",
+                                tint = accentColor
                             )
                         }
                     }

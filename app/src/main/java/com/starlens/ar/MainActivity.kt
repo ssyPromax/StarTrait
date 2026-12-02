@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -27,6 +28,10 @@ import com.starlens.ar.sensor.SkySensorController
 import com.starlens.ar.ui.ArSkyScreen
 import com.starlens.ar.ui.PhotoRecognitionScreen
 import com.starlens.ar.ui.theme.StarLensTheme
+import com.starlens.ar.update.AppUpdateDialog
+import com.starlens.ar.update.GitHubAutoUpdater
+import com.starlens.ar.update.UpdateCheckOutcome
+import kotlinx.coroutines.launch
 
 private enum class MainTab {
     AR_CAMERA,
@@ -73,12 +78,44 @@ private fun StarLensAppRoot(
     onToggleNightRedMode: () -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
     val sensorAttitude by sensorController.attitude.collectAsState()
     val hasSensorHardware by sensorController.hasSensorHardware.collectAsState()
     val observerLocation by sensorController.observerLocation.collectAsState()
 
     var currentTab by remember { mutableStateOf(MainTab.AR_CAMERA) }
     var capturedBitmapForSolve by remember { mutableStateOf<Bitmap?>(null) }
+
+    // GitHub Auto-Update state
+    var availableUpdate by remember { mutableStateOf<UpdateCheckOutcome.UpdateAvailable?>(null) }
+    var isCheckingUpdate by remember { mutableStateOf(false) }
+
+    fun triggerUpdateCheck(manual: Boolean) {
+        if (isCheckingUpdate) return
+        scope.launch {
+            isCheckingUpdate = true
+            if (manual) {
+                Toast.makeText(context, "正在检查 GitHub 最新版本...", Toast.LENGTH_SHORT).show()
+            }
+            when (val outcome = GitHubAutoUpdater.checkForUpdate(context)) {
+                is UpdateCheckOutcome.UpdateAvailable -> {
+                    availableUpdate = outcome
+                }
+                is UpdateCheckOutcome.UpToDate -> {
+                    if (manual) {
+                        Toast.makeText(context, "当前已是最新版本 (v${outcome.currentVersion})", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                is UpdateCheckOutcome.Error -> {
+                    if (manual) {
+                        Toast.makeText(context, outcome.message, Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+            isCheckingUpdate = false
+        }
+    }
 
     var cameraGranted by remember {
         mutableStateOf(
@@ -100,7 +137,7 @@ private fun StarLensAppRoot(
         }
     }
 
-    // Prompt for Camera & Location permissions automatically on first launch for seamless AR rear-camera experience
+    // Startup: request camera/location permissions & silently check GitHub Releases for app updates!
     LaunchedEffect(Unit) {
         val permsToAsk = buildList {
             if (!cameraGranted) add(Manifest.permission.CAMERA)
@@ -116,6 +153,9 @@ private fun StarLensAppRoot(
         } else {
             sensorController.refreshLocationIfPermitted()
         }
+
+        // Silent automatic GitHub update check on launch
+        triggerUpdateCheck(manual = false)
     }
 
     val navBg = if (nightRedMode) Color(0xF0140204) else Color(0xEB070E1F)
@@ -188,6 +228,9 @@ private fun StarLensAppRoot(
                         },
                         onNavigateToPhotoRecognition = {
                             currentTab = MainTab.PHOTO_RECOGNITION
+                        },
+                        onManualCheckUpdate = {
+                            triggerUpdateCheck(manual = true)
                         }
                     )
                 }
@@ -197,10 +240,23 @@ private fun StarLensAppRoot(
                         incomingCapturedBitmap = capturedBitmapForSolve,
                         onConsumedIncomingBitmap = { capturedBitmapForSolve = null },
                         nightRedMode = nightRedMode,
-                        onBackToArCamera = { currentTab = MainTab.AR_CAMERA }
+                        onBackToArCamera = { currentTab = MainTab.AR_CAMERA },
+                        onManualCheckUpdate = {
+                            triggerUpdateCheck(manual = true)
+                        }
                     )
                 }
             }
         }
+    }
+
+    // Show auto-update dialog whenever a newer GitHub release is detected!
+    availableUpdate?.let { upd ->
+        AppUpdateDialog(
+            currentVersion = upd.currentVersion,
+            release = upd.release,
+            accentColor = accent,
+            onDismiss = { availableUpdate = null }
+        )
     }
 }

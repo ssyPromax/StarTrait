@@ -7,6 +7,7 @@ import com.starlens.ar.astronomy.Vec3
 import com.starlens.ar.recognition.FovRangeOption
 import com.starlens.ar.recognition.SampleStarPhotoGenerator
 import com.starlens.ar.recognition.StarPlateSolver
+import com.starlens.ar.update.GitHubAutoUpdater
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.File
@@ -14,6 +15,15 @@ import kotlin.math.abs
 import kotlin.math.exp
 
 class AstronomyAndPlateSolverTest {
+
+    @Test
+    fun githubAutoUpdater_semanticVersionComparisonIsAccurate() {
+        assertTrue(GitHubAutoUpdater.isRemoteNewer("1.1.1", "v1.2.0"))
+        assertTrue(GitHubAutoUpdater.isRemoteNewer("1.2.0", "v1.10.0"))
+        assertTrue(GitHubAutoUpdater.isRemoteNewer("1.2.0", "v1.2.1"))
+        assertFalse(GitHubAutoUpdater.isRemoteNewer("1.2.0", "v1.2.0"))
+        assertFalse(GitHubAutoUpdater.isRemoteNewer("1.2.0", "v1.1.9"))
+    }
 
     @Test
     fun catalogIntegrity_tycho2BinaryIndexAndRoman87BoundariesLoaded() {

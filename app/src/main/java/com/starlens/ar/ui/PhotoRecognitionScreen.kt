@@ -55,7 +55,8 @@ fun PhotoRecognitionScreen(
     incomingCapturedBitmap: Bitmap?,
     onConsumedIncomingBitmap: () -> Unit,
     nightRedMode: Boolean,
-    onBackToArCamera: () -> Unit
+    onBackToArCamera: () -> Unit,
+    onManualCheckUpdate: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -216,15 +217,30 @@ fun PhotoRecognitionScreen(
                         color = Color.White.copy(alpha = 0.72f)
                     )
                 }
-                OutlinedButton(
-                    onClick = onBackToArCamera,
-                    border = BorderStroke(1.dp, accentColor.copy(alpha = 0.6f)),
-                    shape = RoundedCornerShape(12.dp),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Icon(Icons.Default.Videocam, contentDescription = null, tint = accentColor, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("实景AR", color = accentColor, fontSize = 12.sp)
+                    IconButton(
+                        onClick = onManualCheckUpdate,
+                        modifier = Modifier.size(36.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.SystemUpdate,
+                            contentDescription = "检查 GitHub 更新",
+                            tint = accentColor
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onBackToArCamera,
+                        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.6f)),
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Icon(Icons.Default.Videocam, contentDescription = null, tint = accentColor, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("实景AR", color = accentColor, fontSize = 12.sp)
+                    }
                 }
             }
         }
