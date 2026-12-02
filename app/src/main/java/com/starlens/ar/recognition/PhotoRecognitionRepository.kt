@@ -12,37 +12,51 @@ import kotlin.math.atan
 import kotlin.math.max
 
 /**
- * Loads user-selected starry sky photos from gallery Uris or camera captures,
- * extracts optional EXIF focal-length FOV hints, and runs multi-pass astrometric recognition.
+ * Loads user-selected starry sky photos, extracts optional EXIF focal-length FOV hints,
+ * and runs dual-tier astrometric recognition with configurable [FovRangeOption].
  */
 object PhotoRecognitionRepository {
 
     data class LoadedPhotoAnalysis(
         val displayBitmap: Bitmap,
+        val exifHorizontalFovDeg: Double?,
         val result: PhotoSolveResult
     )
 
-    suspend fun analyzeUri(context: Context, uri: Uri): LoadedPhotoAnalysis = withContext(Dispatchers.Default) {
+    suspend fun analyzeUri(
+        context: Context,
+        uri: Uri,
+        fovOption: FovRangeOption = FovRangeOption.AUTO
+    ): LoadedPhotoAnalysis = withContext(Dispatchers.Default) {
         val (exifRotationDeg, exifFovDeg) = readExifMetadata(context, uri)
         val bitmap = decodeScaledBitmap(context, uri, maxSidePx = 1440, rotationDeg = exifRotationDeg)
             ?: throw IllegalArgumentException("无法读取所选图片文件")
-        val result = analyzeBitmapInternal(bitmap, exifFovDeg)
-        LoadedPhotoAnalysis(displayBitmap = bitmap, result = result)
+        val result = analyzeBitmapInternal(bitmap, exifFovDeg, fovOption)
+        LoadedPhotoAnalysis(displayBitmap = bitmap, exifHorizontalFovDeg = exifFovDeg, result = result)
     }
 
-    suspend fun analyzeSamplePreset(preset: SampleStarPhotoGenerator.SamplePreset): LoadedPhotoAnalysis =
-        withContext(Dispatchers.Default) {
-            val bitmap = SampleStarPhotoGenerator.renderSampleBitmap(preset, width = 1024, height = 1280)
-            val result = analyzeBitmapInternal(bitmap, exifHorizontalFovDeg = null)
-            LoadedPhotoAnalysis(displayBitmap = bitmap, result = result)
-        }
-
-    suspend fun analyzeBitmap(bitmap: Bitmap): PhotoSolveResult = withContext(Dispatchers.Default) {
-        analyzeBitmapInternal(bitmap, exifHorizontalFovDeg = null)
+    suspend fun analyzeSamplePreset(
+        preset: SampleStarPhotoGenerator.SamplePreset,
+        fovOption: FovRangeOption = FovRangeOption.AUTO
+    ): LoadedPhotoAnalysis = withContext(Dispatchers.Default) {
+        val bitmap = SampleStarPhotoGenerator.renderSampleBitmap(preset, width = 1024, height = 1280)
+        val result = analyzeBitmapInternal(bitmap, exifHorizontalFovDeg = null, fovOption = fovOption)
+        LoadedPhotoAnalysis(displayBitmap = bitmap, exifHorizontalFovDeg = null, result = result)
     }
 
-    private fun analyzeBitmapInternal(bitmap: Bitmap, exifHorizontalFovDeg: Double?): PhotoSolveResult {
-        // Keep up to 1280px working resolution so tiny 1.5-2px wide-angle stars retain full sharpness!
+    suspend fun analyzeBitmap(
+        bitmap: Bitmap,
+        exifHorizontalFovDeg: Double? = null,
+        fovOption: FovRangeOption = FovRangeOption.AUTO
+    ): PhotoSolveResult = withContext(Dispatchers.Default) {
+        analyzeBitmapInternal(bitmap, exifHorizontalFovDeg, fovOption)
+    }
+
+    private fun analyzeBitmapInternal(
+        bitmap: Bitmap,
+        exifHorizontalFovDeg: Double?,
+        fovOption: FovRangeOption
+    ): PhotoSolveResult {
         val maxSide = max(bitmap.width, bitmap.height)
         val workBmp = if (maxSide > 1280) {
             val scale = 1280f / maxSide
@@ -62,7 +76,8 @@ object PhotoRecognitionRepository {
             argbPixels = pixels,
             width = w,
             height = h,
-            exifHorizontalFovDeg = exifHorizontalFovDeg
+            exifHorizontalFovDeg = exifHorizontalFovDeg,
+            fovOption = fovOption
         )
     }
 
@@ -81,7 +96,7 @@ object PhotoRecognitionRepository {
                     else -> 0
                 }
                 val focal35 = exif.getAttributeInt(ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM, 0)
-                val fovDeg = if (focal35 in 10..200) {
+                val fovDeg = if (focal35 in 10..300) {
                     val sensorSpanMm = if (rotDeg == 90 || rotDeg == 270) 24.0 else 36.0
                     Math.toDegrees(2.0 * atan((sensorSpanMm * 0.5) / focal35.toDouble()))
                 } else {

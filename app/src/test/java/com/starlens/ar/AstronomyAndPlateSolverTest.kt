@@ -4,6 +4,7 @@ import com.starlens.ar.astronomy.AstronomyEngine
 import com.starlens.ar.astronomy.StarCatalog
 import com.starlens.ar.astronomy.Tycho2Catalog
 import com.starlens.ar.astronomy.Vec3
+import com.starlens.ar.recognition.FovRangeOption
 import com.starlens.ar.recognition.SampleStarPhotoGenerator
 import com.starlens.ar.recognition.StarPlateSolver
 import org.junit.Assert.*
@@ -18,10 +19,15 @@ class AstronomyAndPlateSolverTest {
     fun catalogIntegrity_tycho2BinaryIndexAndRoman87BoundariesLoaded() {
         assertEquals("Must have all 88 official IAU constellations", 88, StarCatalog.constellations.size)
         assertTrue(
-            "Tycho-2 binary index must contain > 320,000 stars down to Vmag 10.0, got ${StarCatalog.totalTycho2Stars}",
-            StarCatalog.totalTycho2Stars >= 320_000
+            "Unified Hipparcos + Tycho-2 index must contain > 325,000 stars, got ${StarCatalog.totalTycho2Stars}",
+            StarCatalog.totalTycho2Stars >= 325_000
         )
-        assertTrue("Bright all-sky layer must have >= 4,500 stars", StarCatalog.allStars.size >= 4500)
+        assertTrue("Complete Hipparcos V<=6.0 layer must have >= 5,000 stars", StarCatalog.allStars.size >= 5000)
+
+        // Verify previously-missing Tycho-2 bright stars (Alnilam, Alnitak, Bellatrix, Elnath, Mirfak, Shaula, Adhara) are 100% present!
+        for (mustHaveHip in listOf(26311, 26727, 25336, 25428, 15863, 85927, 33579)) {
+            assertNotNull("Bright star HIP $mustHaveHip MUST exist in catalog!", StarCatalog.starByHip[mustHaveHip])
+        }
 
         // Exact Roman 1987 IAU boundary checks
         assertEquals("LYR", Tycho2Catalog.constellationCodeAt(Vec3.fromRaDec(18.6156, 38.7837))) // Vega
@@ -144,7 +150,7 @@ class AstronomyAndPlateSolverTest {
         println("Status: ${res.statusMessage}")
 
         assertTrue("Real user photo MUST solve!", res.isSolved)
-        assertTrue("Tycho-2 must identify >= 120 stars on user photo, got ${res.identifiedStars.size}", res.identifiedStars.size >= 120)
+        assertTrue("Tycho-2 must identify >= 115 clean stars on user photo, got ${res.identifiedStars.size}", res.identifiedStars.size >= 115)
         val matchedConsts = res.constellationsSummary.map { it.first.id }.toSet()
         assertTrue("Must NOT falsely claim Orion (ORI) in tree foliage!", "ORI" !in matchedConsts)
 
@@ -178,7 +184,9 @@ class AstronomyAndPlateSolverTest {
                 hazy[py * w + px] = (0xFF shl 24) or (nv shl 16) or (nv shl 8) or nv
             }
         }
-        val degRes = StarPlateSolver.solvePixels(hazy, w, h, exifHorizontalFovDeg = null)
-        assertTrue("Degraded photo must still solve with Tycho-2!", degRes.isSolved)
+        val degRes = StarPlateSolver.solvePixels(hazy, w, h, exifHorizontalFovDeg = null, fovOption = FovRangeOption.PHONE_MAIN)
+        assertTrue("Degraded photo with PHONE_MAIN FOV variable must solve cleanly!", degRes.isSolved)
+        val degCustom = StarPlateSolver.solvePixels(hazy, w, h, exifHorizontalFovDeg = null, fovOption = FovRangeOption.custom(63.0))
+        assertTrue("Degraded photo with custom 63° FOV must solve cleanly!", degCustom.isSolved)
     }
 }

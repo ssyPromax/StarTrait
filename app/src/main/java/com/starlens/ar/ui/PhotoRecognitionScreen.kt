@@ -61,9 +61,21 @@ fun PhotoRecognitionScreen(
     val scope = rememberCoroutineScope()
 
     var currentBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var currentExifFov by remember { mutableStateOf<Double?>(null) }
     var solveResult by remember { mutableStateOf<PhotoSolveResult?>(null) }
     var isAnalyzing by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+
+    var selectedFovPresetId by remember { mutableStateOf(FovRangeOption.AUTO.id) }
+    var customFovDeg by remember { mutableFloatStateOf(62f) }
+
+    val activeFovOption = remember(selectedFovPresetId, customFovDeg) {
+        if (selectedFovPresetId == "custom") {
+            FovRangeOption.custom(customFovDeg.toDouble())
+        } else {
+            FovRangeOption.presets.find { it.id == selectedFovPresetId } ?: FovRangeOption.AUTO
+        }
+    }
 
     var showConstellationLines by remember { mutableStateOf(true) }
     var showStarLabels by remember { mutableStateOf(true) }
@@ -77,6 +89,24 @@ fun PhotoRecognitionScreen(
     val goldColor = if (nightRedMode) Color(0xFFFF8A80) else Color(0xFFFFD573)
     val surfaceBg = if (nightRedMode) Color(0xFF140305) else Color(0xFF0B1428)
 
+    fun reSolveCurrentPhoto(option: FovRangeOption) {
+        val bmp = currentBitmap ?: return
+        scope.launch {
+            isAnalyzing = true
+            errorMessage = null
+            highlightedStarId = null
+            selectedConstellationFilter = null
+            runCatching {
+                PhotoRecognitionRepository.analyzeBitmap(bmp, currentExifFov, option)
+            }.onSuccess { r ->
+                solveResult = r
+            }.onFailure { e ->
+                errorMessage = e.message ?: "重新解算失败"
+            }
+            isAnalyzing = false
+        }
+    }
+
     fun analyzeGalleryUri(uri: Uri) {
         scope.launch {
             isAnalyzing = true
@@ -84,9 +114,10 @@ fun PhotoRecognitionScreen(
             highlightedStarId = null
             selectedConstellationFilter = null
             runCatching {
-                PhotoRecognitionRepository.analyzeUri(context, uri)
+                PhotoRecognitionRepository.analyzeUri(context, uri, activeFovOption)
             }.onSuccess { loaded ->
                 currentBitmap = loaded.displayBitmap
+                currentExifFov = loaded.exifHorizontalFovDeg
                 solveResult = loaded.result
             }.onFailure { e ->
                 errorMessage = e.message ?: "读取或解析星空图片失败"
@@ -101,10 +132,20 @@ fun PhotoRecognitionScreen(
             errorMessage = null
             highlightedStarId = null
             selectedConstellationFilter = null
+            // Reset to AUTO if locked to an incompatible FOV preset so sample presets always showcase smoothly
+            val opt = if (selectedFovPresetId == FovRangeOption.AUTO.id ||
+                preset.horizontalFovDeg in activeFovOption.minFovDeg..activeFovOption.maxFovDeg
+            ) {
+                activeFovOption
+            } else {
+                selectedFovPresetId = FovRangeOption.AUTO.id
+                FovRangeOption.AUTO
+            }
             runCatching {
-                PhotoRecognitionRepository.analyzeSamplePreset(preset)
+                PhotoRecognitionRepository.analyzeSamplePreset(preset, opt)
             }.onSuccess { loaded ->
                 currentBitmap = loaded.displayBitmap
+                currentExifFov = null
                 solveResult = loaded.result
             }.onFailure { e ->
                 errorMessage = e.message ?: "样张识别失败"
@@ -120,7 +161,8 @@ fun PhotoRecognitionScreen(
             highlightedStarId = null
             selectedConstellationFilter = null
             currentBitmap = incomingCapturedBitmap
-            val res = PhotoRecognitionRepository.analyzeBitmap(incomingCapturedBitmap)
+            currentExifFov = null
+            val res = PhotoRecognitionRepository.analyzeBitmap(incomingCapturedBitmap, null, activeFovOption)
             solveResult = res
             isAnalyzing = false
             onConsumedIncomingBitmap()
@@ -210,6 +252,100 @@ fun PhotoRecognitionScreen(
                 Icon(Icons.Default.UploadFile, contentDescription = null, modifier = Modifier.size(20.dp))
                 Spacer(Modifier.width(8.dp))
                 Text("从相册上传星空照片", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+            }
+        }
+
+        // ==================== 1b. Field of View (FOV / Focal Length) Constraint Selector ====================
+        item {
+            Surface(
+                color = surfaceBg,
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(1.dp, accentColor.copy(alpha = 0.30f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "视场角 / 拍摄焦段设定：${activeFovOption.label}",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White
+                        )
+                        Text(
+                            text = activeFovOption.subtitle,
+                            fontSize = 11.sp,
+                            color = accentColor
+                        )
+                    }
+
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(FovRangeOption.presets) { opt ->
+                            val active = selectedFovPresetId == opt.id
+                            FilterPill(
+                                label = opt.label,
+                                active = active,
+                                accent = if (active && opt.id != "auto") goldColor else accentColor,
+                                onClick = {
+                                    selectedFovPresetId = opt.id
+                                    if (currentBitmap != null && !isAnalyzing) {
+                                        reSolveCurrentPhoto(opt)
+                                    }
+                                }
+                            )
+                        }
+                        item {
+                            val isCustom = selectedFovPresetId == "custom"
+                            FilterPill(
+                                label = if (isCustom) "自定义 ${customFovDeg.toInt()}°" else "自定义度数",
+                                active = isCustom,
+                                accent = goldColor,
+                                onClick = {
+                                    selectedFovPresetId = "custom"
+                                    if (currentBitmap != null && !isAnalyzing) {
+                                        reSolveCurrentPhoto(FovRangeOption.custom(customFovDeg.toDouble()))
+                                    }
+                                }
+                            )
+                        }
+                    }
+
+                    if (selectedFovPresetId == "custom") {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = "水平视场 ${customFovDeg.toInt()}°",
+                                fontSize = 12.sp,
+                                color = goldColor,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Slider(
+                                value = customFovDeg,
+                                onValueChange = { customFovDeg = it },
+                                onValueChangeFinished = {
+                                    if (currentBitmap != null && !isAnalyzing) {
+                                        reSolveCurrentPhoto(FovRangeOption.custom(customFovDeg.toDouble()))
+                                    }
+                                },
+                                valueRange = 6f..115f,
+                                colors = SliderDefaults.colors(
+                                    thumbColor = goldColor,
+                                    activeTrackColor = goldColor
+                                ),
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                }
             }
         }
 
