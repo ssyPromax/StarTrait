@@ -24,7 +24,7 @@ data class FovRangeOption(
         const val CUSTOM_MAX_FOV_DEG = 115.0
         private const val EXP_SLIDER_BASE = 1.5
 
-        val AUTO = FovRangeOption("auto", "自动盲解", "全视场 6°~115°", 6.0, 115.0)
+        val AUTO = FovRangeOption("auto", "自动盲解", "全视场 0°~115°", 0.0, 115.0)
         val ULTRA_WIDE = FovRangeOption("ultrawide", "超广角", "80°~115° (12~16mm)", 78.0, 118.0)
         val PHONE_MAIN = FovRangeOption("phone_main", "手机主摄", "50°~78° (22~28mm)", 48.0, 80.0)
         val STANDARD = FovRangeOption("standard", "标准/人像", "26°~52° (35~70mm)", 25.0, 54.0)
@@ -944,7 +944,7 @@ object StarPlateSolver {
                     imageWidth = imageWidth,
                     imageHeight = imageHeight,
                     trialFovs = teleTrials,
-                    minFovBound = max(0.05, minAllowedFov * 0.82),
+                    minFovBound = if (isExplicitUserFov) max(0.05, minAllowedFov * 0.82) else 6.0,
                     maxFovBound = min(29.0, maxAllowedFov * 1.15),
                     minQuadAng = 1.2f,
                     maxQuadAng = 14.0f,
@@ -956,31 +956,7 @@ object StarPlateSolver {
             }
         }
 
-        // ==================== STAGE B2: Deep Narrow-Field Tycho-2 Index (FOV <= 9.5°, V <= 8.5) ====================
-        // Enables blind plate solving of telescope/eyepiece/binocular photos (0.5°..9°) where V<=5.3 stars are too sparse!
-        if ((bestSolution == null || bestSolution.logOdds < 28.0 || bestSolution.independentInliers < 6) &&
-            minAllowedFov <= 9.5 && blobs.size >= 4
-        ) {
-            val deepSeeds = StarImageDetector.selectUniformizedSeeds(blobs, imageWidth, imageHeight, maxSeeds = 24)
-            val deepTrialFov = ((minAllowedFov + min(9.5, maxAllowedFov)) * 0.5).coerceIn(0.6, 8.5)
-            val deepMinBound = max(0.35, minAllowedFov * 0.65)
-            val deepMaxBound = min(11.5, max(maxAllowedFov * 1.35, deepTrialFov * 1.45))
-            val deepSol = searchDeepNarrowTable(
-                index = deepNarrowIndex,
-                seeds = deepSeeds,
-                allBlobs = blobs,
-                imageWidth = imageWidth,
-                imageHeight = imageHeight,
-                trialFovDeg = deepTrialFov,
-                minFovBound = deepMinBound,
-                maxFovBound = deepMaxBound
-            )
-            if (deepSol != null && (bestSolution == null || deepSol.logOdds > bestSolution.logOdds)) {
-                bestSolution = deepSol
-            }
-        }
-
-        // ==================== STAGE C: 3-Star Spherical Triangle Fallback ====================
+        // ==================== STAGE C: 3-Star Spherical Triangle Fallback (> 22°) ====================
         if ((bestSolution == null || bestSolution.logOdds < 13.5) && maxAllowedFov >= 22.0) {
             val centerX = imageWidth * 0.5
             val centerY = imageHeight * 0.5
@@ -1009,7 +985,7 @@ object StarPlateSolver {
                                     imageWidth = imageWidth,
                                     imageHeight = imageHeight,
                                     initialFocalPx = focalPx,
-                                    minFovBound = minAllowedFov * 0.82,
+                                    minFovBound = if (isExplicitUserFov) minAllowedFov * 0.82 else 6.0,
                                     maxFovBound = maxAllowedFov * 1.18,
                                     mirroredX = false
                                 ) ?: continue
@@ -1021,6 +997,49 @@ object StarPlateSolver {
                         }
                     }
                 }
+            }
+        }
+
+        // ==================== STAGE B2: Deep Narrow-Field Tycho-2 Index (0°..6° auto fallback when conf < 95%, or explicit <= 9.5°) ====================
+        val currentConf = bestSolution?.let { computeConfidencePercent(it.logOdds) } ?: 0
+        val shouldTryDeepNarrow = blobs.size >= 4 && if (!isExplicitUserFov) {
+            // AUTO blind solve: >6° was tried first; if confidence < 95%, continue trying 0°..6°!
+            bestSolution == null || currentConf < 95
+        } else {
+            minAllowedFov <= 9.5 && (bestSolution == null || currentConf < 95)
+        }
+
+        if (shouldTryDeepNarrow) {
+            val deepSeeds = StarImageDetector.selectUniformizedSeeds(blobs, imageWidth, imageHeight, maxSeeds = 24)
+            val deepTrials: List<Double>
+            val deepMinBound: Double
+            val deepMaxBound: Double
+            if (!isExplicitUserFov) {
+                deepTrials = listOf(4.2, 1.8)
+                deepMinBound = 0.25
+                deepMaxBound = 6.5
+            } else {
+                val trial = ((minAllowedFov + min(9.5, maxAllowedFov)) * 0.5).coerceIn(0.6, 8.5)
+                deepTrials = listOf(trial)
+                deepMinBound = max(0.25, minAllowedFov * 0.65)
+                deepMaxBound = min(11.5, max(maxAllowedFov * 1.35, trial * 1.45))
+            }
+
+            for (trialFov in deepTrials) {
+                val deepSol = searchDeepNarrowTable(
+                    index = deepNarrowIndex,
+                    seeds = deepSeeds,
+                    allBlobs = blobs,
+                    imageWidth = imageWidth,
+                    imageHeight = imageHeight,
+                    trialFovDeg = trialFov,
+                    minFovBound = deepMinBound,
+                    maxFovBound = deepMaxBound
+                )
+                if (deepSol != null && (bestSolution == null || deepSol.logOdds > bestSolution.logOdds)) {
+                    bestSolution = deepSol
+                }
+                if (bestSolution != null && computeConfidencePercent(bestSolution.logOdds) >= 95) break
             }
         }
 
@@ -1688,7 +1707,7 @@ object StarPlateSolver {
 
         val namedCount = identified.count { it.star.hasTraditionalChineseName }
         val tycOnlyCount = identified.size - namedCount
-        val conf = (76 + min(23, (solution.logOdds * 0.45).toInt())).coerceIn(78, 99)
+        val conf = computeConfidencePercent(solution.logOdds)
         val mainConsts = summary.take(5).joinToString("、") { "${it.first.nameZh}(${it.second}颗)" }
         val tycNote = if (tycOnlyCount > 0) "（含命名星 $namedCount 颗、Tycho-2 暗星 $tycOnlyCount 颗）" else ""
 
@@ -1706,6 +1725,10 @@ object StarPlateSolver {
             constellationOverlays = overlays.sortedByDescending { it.matchedStarCount },
             constellationsSummary = summary
         )
+    }
+
+    private fun computeConfidencePercent(logOdds: Double): Int {
+        return (76 + min(23, (logOdds * 0.45).toInt())).coerceIn(78, 99)
     }
 
     private fun failedResult(blobCount: Int, msg: String): PhotoSolveResult {
