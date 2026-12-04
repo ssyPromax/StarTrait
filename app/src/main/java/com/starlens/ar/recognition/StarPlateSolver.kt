@@ -961,7 +961,7 @@ object StarPlateSolver {
         if ((bestSolution == null || bestSolution.logOdds < 28.0 || bestSolution.independentInliers < 6) &&
             minAllowedFov <= 9.5 && blobs.size >= 4
         ) {
-            val deepSeeds = blobs.take(min(22, blobs.size))
+            val deepSeeds = StarImageDetector.selectUniformizedSeeds(blobs, imageWidth, imageHeight, maxSeeds = 24)
             val deepTrialFov = ((minAllowedFov + min(9.5, maxAllowedFov)) * 0.5).coerceIn(0.6, 8.5)
             val deepMinBound = max(0.35, minAllowedFov * 0.65)
             val deepMaxBound = min(11.5, max(maxAllowedFov * 1.35, deepTrialFov * 1.45))
@@ -1420,14 +1420,14 @@ object StarPlateSolver {
                     val b = allBlobs[bestBi]
                     matchedBlobPts.add(b)
                     matchedSky.add(star.j2000Vec)
-                    val w = (10.8 - star.magnitude.coerceIn(-1.5f, 10.0f)).toDouble()
+                    val acc = 1.0 - (bestD2 / tolSq)
+                    // Purely geometric accuracy weight (no relative image brightness / flat-field assumption!)
+                    val w = 0.65 + 0.35 * acc
                     weights.add(w)
 
                     if (!seedIdSet.contains(star.id)) {
                         independentInliers++
-                        val acc = 1.0 - (bestD2 / tolSq)
-                        val rankBoost = if (bestBi < 18) 1.25 else 0.95
-                        logOdds += ln(1.0 / pBg) * (0.55 + 0.45 * acc) * rankBoost + (w * 0.22)
+                        logOdds += ln(1.0 / pBg) * (0.55 + 0.45 * acc)
                     }
                 } else if (!seedIdSet.contains(star.id)) {
                     // Calibrated Bayesian miss penalty (bright stars penalized strongly; faint stars pay expected random-rate cost)
