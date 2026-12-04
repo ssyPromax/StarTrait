@@ -172,7 +172,7 @@ private fun StarLensAppRoot(
                     selected = currentTab == MainTab.AR_CAMERA,
                     onClick = { currentTab = MainTab.AR_CAMERA },
                     icon = { Icon(Icons.Default.Public, contentDescription = "实景星空 AR") },
-                    label = { Text("实景星空 AR", fontWeight = FontWeight.SemiBold) },
+                    label = { Text("实景星空", fontWeight = FontWeight.Medium) },
                     colors = NavigationBarItemDefaults.colors(
                         selectedIconColor = Color(0xFF041424),
                         selectedTextColor = accent,
@@ -185,7 +185,7 @@ private fun StarLensAppRoot(
                     selected = currentTab == MainTab.PHOTO_RECOGNITION,
                     onClick = { currentTab = MainTab.PHOTO_RECOGNITION },
                     icon = { Icon(Icons.Default.ImageSearch, contentDescription = "照片识星") },
-                    label = { Text("上传照片识星", fontWeight = FontWeight.SemiBold) },
+                    label = { Text("照片识星", fontWeight = FontWeight.Medium) },
                     colors = NavigationBarItemDefaults.colors(
                         selectedIconColor = Color(0xFF041424),
                         selectedTextColor = accent,

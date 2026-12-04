@@ -503,16 +503,16 @@ fun ArSkyScreen(
                     Column(modifier = Modifier.weight(1f)) {
                         val dirText = AstronomyEngine.compassLabel(activeAttitude.azimuthDeg)
                         Text(
-                            text = "StarTrait · $dirText ${"%.0f°".format(activeAttitude.azimuthDeg)} · 仰角 ${"%+.0f°".format(activeAttitude.altitudeDeg)} · 视场 ${"%.0f°".format(horizontalFovDeg)}",
+                            text = "$dirText ${"%.0f°".format(activeAttitude.azimuthDeg)} · 仰角 ${"%+.0f°".format(activeAttitude.altitudeDeg)} · ${"%.0f°".format(horizontalFovDeg)}",
                             color = accentColor,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold
                         )
                         val aimedLabel = skyScene.centeredStar?.let {
-                            "准星锁定：${it.star.nameZh} (${it.constellationNameZh})"
+                            "${it.star.nameZh} · ${it.constellationNameZh}"
                         } ?: skyScene.centeredConstellation?.let {
-                            "当前对准：${it.nameZh} (${it.nameLatin})"
-                        } ?: "移动手机将后置摄像头对准夜空"
+                            "${it.nameZh} · ${it.nameLatin}"
+                        } ?: "对准夜空查看星图"
                         Text(
                             text = aimedLabel,
                             color = Color.White,
@@ -568,7 +568,7 @@ fun ArSkyScreen(
             ) {
                 // Camera Mode Chip
                 HudChip(
-                    label = if (cameraPermissionGranted && useLiveCamera) "实景相机 AR" else "模拟深空底图",
+                    label = if (cameraPermissionGranted && useLiveCamera) "实景" else "模拟",
                     icon = Icons.Default.Videocam,
                     active = cameraPermissionGranted && useLiveCamera,
                     accent = accentColor,
@@ -583,7 +583,7 @@ fun ArSkyScreen(
 
                 // Gyroscope / Touch Mode Chip
                 HudChip(
-                    label = if (useSensorTracking) "陀螺仪追踪中" else "触控环视 (点此回正)",
+                    label = if (useSensorTracking) "陀螺仪" else "回正",
                     icon = Icons.Default.Explore,
                     active = useSensorTracking,
                     accent = accentColor,
@@ -596,7 +596,7 @@ fun ArSkyScreen(
 
                 // Constellation Lines Chip
                 HudChip(
-                    label = "星座连线",
+                    label = "星座线",
                     icon = Icons.Default.AutoAwesome,
                     active = showConstellationLines,
                     accent = accentColor,
@@ -775,7 +775,7 @@ fun ArSkyScreen(
                     ) {
                         Icon(Icons.Default.PhotoCamera, contentDescription = null, tint = accentColor, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text(if (isCapturingFrame) "拍摄中..." else "拍下当前星空识图", fontSize = 13.sp)
+                        Text(if (isCapturingFrame) "拍摄中..." else "拍照识星", fontSize = 13.sp)
                     }
                 }
 
@@ -790,7 +790,7 @@ fun ArSkyScreen(
                 ) {
                     Icon(Icons.Default.AddPhotoAlternate, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("上传星空照片识别", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    Text("相册识星", fontWeight = FontWeight.Bold, fontSize = 13.sp)
                 }
             }
         }

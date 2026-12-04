@@ -5,6 +5,7 @@ import com.starlens.ar.astronomy.StarCatalog
 import com.starlens.ar.astronomy.StarEntry
 import com.starlens.ar.astronomy.Tycho2Catalog
 import com.starlens.ar.astronomy.Vec3
+import java.util.Locale
 import kotlin.math.*
 
 /**
@@ -19,21 +20,63 @@ data class FovRangeOption(
     val maxFovDeg: Double
 ) {
     companion object {
-        val AUTO = FovRangeOption("auto", "自动盲解", "全视场 6°~115° (优先读取EXIF焦距)", 6.0, 115.0)
-        val ULTRA_WIDE = FovRangeOption("ultrawide", "超广角", "80°~115° (等效 12~16mm)", 78.0, 118.0)
-        val PHONE_MAIN = FovRangeOption("phone_main", "手机主摄", "50°~78° (等效 22~28mm)", 48.0, 80.0)
-        val STANDARD = FovRangeOption("standard", "标准/人像", "26°~52° (等效 35~70mm)", 25.0, 54.0)
-        val TELEPHOTO = FovRangeOption("telephoto", "长焦深空", "5°~26° (等效 85~350mm)", 5.0, 27.0)
+        const val CUSTOM_MIN_FOV_DEG = 0.0
+        const val CUSTOM_MAX_FOV_DEG = 115.0
+        private const val EXP_SLIDER_BASE = 1.5
+
+        val AUTO = FovRangeOption("auto", "自动盲解", "全视场 6°~115°", 6.0, 115.0)
+        val ULTRA_WIDE = FovRangeOption("ultrawide", "超广角", "80°~115° (12~16mm)", 78.0, 118.0)
+        val PHONE_MAIN = FovRangeOption("phone_main", "手机主摄", "50°~78° (22~28mm)", 48.0, 80.0)
+        val STANDARD = FovRangeOption("standard", "标准/人像", "26°~52° (35~70mm)", 25.0, 54.0)
+        val TELEPHOTO = FovRangeOption("telephoto", "长焦深空", "5°~26° (85~350mm)", 5.0, 27.0)
 
         val presets: List<FovRangeOption> = listOf(AUTO, PHONE_MAIN, ULTRA_WIDE, STANDARD, TELEPHOTO)
 
+        /**
+         * Maps normalized slider position [fraction] in [0, 1] to FOV in [0°, 115°] on a shifted exponential axis:
+         * fov(t) = base * ((maxFov / base + 1)^t - 1).
+         * Values < 3° preserve 1 decimal place (0.1° step); values >= 3° snap to integers.
+         */
+        fun sliderPositionToFov(fraction: Float): Double {
+            val t = fraction.toDouble().coerceIn(0.0, 1.0)
+            val k = CUSTOM_MAX_FOV_DEG / EXP_SLIDER_BASE + 1.0
+            val raw = EXP_SLIDER_BASE * (k.pow(t) - 1.0)
+            return when {
+                raw <= 0.05 -> 0.0
+                raw < 3.0 -> ((raw * 10.0).roundToInt() / 10.0).coerceAtMost(2.9)
+                else -> raw.roundToInt().toDouble().coerceIn(3.0, CUSTOM_MAX_FOV_DEG)
+            }
+        }
+
+        /** Inverse of [sliderPositionToFov]: maps FOV in [0°, 115°] back to normalized slider position [0, 1]. */
+        fun fovToSliderPosition(fovDeg: Double): Float {
+            val clamped = fovDeg.coerceIn(CUSTOM_MIN_FOV_DEG, CUSTOM_MAX_FOV_DEG)
+            val k = CUSTOM_MAX_FOV_DEG / EXP_SLIDER_BASE + 1.0
+            return (ln(clamped / EXP_SLIDER_BASE + 1.0) / ln(k)).toFloat().coerceIn(0f, 1f)
+        }
+
+        /** Formats FOV degrees: `0°` at zero, 1 decimal place when < 3° (e.g. `1.5°`), integer when >= 3°. */
+        fun formatFovDeg(fovDeg: Double): String {
+            val v = fovDeg.coerceAtLeast(0.0)
+            return when {
+                v <= 0.0 -> "0°"
+                v < 3.0 -> "%.1f°".format(Locale.US, v)
+                else -> "${v.roundToInt()}°"
+            }
+        }
+
         fun custom(targetFovDeg: Double, toleranceRatio: Double = 0.18): FovRangeOption {
-            val minF = (targetFovDeg * (1.0 - toleranceRatio)).coerceIn(4.0, 120.0)
-            val maxF = (targetFovDeg * (1.0 + toleranceRatio)).coerceIn(minF + 2.0, 125.0)
+            val clamped = targetFovDeg.coerceIn(CUSTOM_MIN_FOV_DEG, CUSTOM_MAX_FOV_DEG)
+            val minF = (clamped * (1.0 - toleranceRatio)).coerceIn(CUSTOM_MIN_FOV_DEG, CUSTOM_MAX_FOV_DEG)
+            val maxF = if (clamped < 3.0) {
+                (clamped * (1.0 + toleranceRatio)).coerceAtLeast(minF + 0.4).coerceAtMost(125.0)
+            } else {
+                (clamped * (1.0 + toleranceRatio)).coerceIn(minF + 2.0, 125.0)
+            }
             return FovRangeOption(
                 id = "custom",
-                label = "指定 ${targetFovDeg.roundToInt()}°",
-                subtitle = "视场锁定 ${"%.0f°".format(minF)}~${"%.0f°".format(maxF)}",
+                label = "自定义 ${formatFovDeg(clamped)}",
+                subtitle = "${formatFovDeg(minF)}~${formatFovDeg(maxF)}",
                 minFovDeg = minF,
                 maxFovDeg = maxF
             )
@@ -665,7 +708,7 @@ object StarPlateSolver {
                     imageWidth = imageWidth,
                     imageHeight = imageHeight,
                     trialFovs = teleTrials,
-                    minFovBound = max(4.0, minAllowedFov * 0.82),
+                    minFovBound = max(0.05, minAllowedFov * 0.82),
                     maxFovBound = min(29.0, maxAllowedFov * 1.15),
                     minQuadAng = 1.2f,
                     maxQuadAng = 14.0f,
@@ -686,7 +729,7 @@ object StarPlateSolver {
                 .ifEmpty { listOf((minAllowedFov + maxAllowedFov) * 0.5) }
 
             for (fovDeg in triFovs) {
-                val focalPx = (imageWidth * 0.5) / tan(Math.toRadians(fovDeg * 0.5))
+                val focalPx = (imageWidth * 0.5) / tan(Math.toRadians(fovDeg.coerceAtLeast(0.05) * 0.5))
                 val camVecs = Array(triTop) { i ->
                     pixelToCamVec(seeds[i].x, seeds[i].y, centerX, centerY, focalPx, 0.0, false)
                 }
@@ -725,7 +768,7 @@ object StarPlateSolver {
         val minIndep = if (blobs.size <= 5) 1 else 2
         if (winner == null || winner.independentInliers < minIndep || winner.logOdds < 13.5) {
             val hint = if (isExplicitUserFov) {
-                "当前锁定视场为【${fovOption.label} (${fovOption.minFovDeg.toInt()}°~${fovOption.maxFovDeg.toInt()}°)】，若不确定拍摄镜头焦距，可切换为【自动盲解】重试。"
+                "当前锁定视场为【${fovOption.label} (${FovRangeOption.formatFovDeg(fovOption.minFovDeg)}~${FovRangeOption.formatFovDeg(fovOption.maxFovDeg)})】，若不确定拍摄镜头焦距，可切换为【自动盲解】重试。"
             } else {
                 "若该图经过裁剪或对比度极低，可在上方手动选择对应的【视场/焦段】（如手机主摄、标准或长焦）大幅提升锁定率。"
             }
@@ -776,7 +819,7 @@ object StarPlateSolver {
         val set = LinkedHashSet<Double>()
         if (isExplicitUserFov) {
             val hi = min(26.0, fovOption.maxFovDeg)
-            val lo = max(5.0, fovOption.minFovDeg)
+            val lo = max(0.2, fovOption.minFovDeg)
             if (lo <= hi) {
                 set.add((lo + hi) * 0.5)
                 set.add(lo * 0.72 + hi * 0.28)
@@ -814,7 +857,7 @@ object StarPlateSolver {
             if (mirrored && best != null && best.logOdds >= 22.0) break
 
             for (fovDeg in trialFovs) {
-                val focalPx = (imageWidth * 0.5) / tan(Math.toRadians(fovDeg * 0.5))
+                val focalPx = (imageWidth * 0.5) / tan(Math.toRadians(fovDeg.coerceAtLeast(0.05) * 0.5))
                 val camVecs = Array(topN) { i ->
                     pixelToCamVec(seeds[i].x, seeds[i].y, centerX, centerY, focalPx, 0.0, mirrored)
                 }

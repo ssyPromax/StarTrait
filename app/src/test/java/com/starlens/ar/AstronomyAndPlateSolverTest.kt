@@ -17,6 +17,63 @@ import kotlin.math.exp
 class AstronomyAndPlateSolverTest {
 
     @Test
+    fun customFovExponentialSlider_supportsZeroFloorAndDecimalsBelowThree() {
+        assertEquals(0.0, FovRangeOption.sliderPositionToFov(0f), 1e-6)
+        assertEquals(115.0, FovRangeOption.sliderPositionToFov(1f), 1e-6)
+        assertEquals("0°", FovRangeOption.formatFovDeg(0.0))
+        assertEquals("0.5°", FovRangeOption.formatFovDeg(0.5))
+        assertEquals("2.9°", FovRangeOption.formatFovDeg(2.9))
+        assertEquals("3°", FovRangeOption.formatFovDeg(3.0))
+        assertEquals("62°", FovRangeOption.formatFovDeg(62.0))
+
+        // Exponential axis: midpoint (0.5) must be much smaller than linear midpoint (57.5)
+        val midFov = FovRangeOption.sliderPositionToFov(0.5f)
+        assertTrue("Exponential midpoint should be < 20 deg, got $midFov", midFov in 8.0..20.0)
+
+        // Small FOV below 3° must allow decimals and non-zero resolution on slider
+        val lowPos = FovRangeOption.fovToSliderPosition(1.5)
+        assertEquals(1.5, FovRangeOption.sliderPositionToFov(lowPos), 0.11)
+        assertTrue("1.5° should occupy noticeable slider travel (>10%), got $lowPos", lowPos > 0.10f)
+
+        // Custom option at 0° and 1.2° should keep minFovDeg >= 0 without forcing 4° floor
+        val zeroOpt = FovRangeOption.custom(0.0)
+        assertEquals(0.0, zeroOpt.minFovDeg, 1e-6)
+        assertTrue(zeroOpt.maxFovDeg > zeroOpt.minFovDeg)
+
+        val smallOpt = FovRangeOption.custom(1.2)
+        assertTrue("Custom 1.2° minFovDeg should be < 1.2°, got ${smallOpt.minFovDeg}", smallOpt.minFovDeg in 0.8..1.1)
+        assertEquals("自定义 1.2°", smallOpt.label)
+    }
+
+    @Test
+    fun githubAutoUpdater_webFallbackParsersExtractTagApkAndNotes() {
+        assertEquals(
+            "v1.3.0",
+            GitHubAutoUpdater.parseTagFromLocationUrl("https://github.com/ssyPromax/StarTrait/releases/tag/v1.3.0")
+        )
+        assertEquals(
+            "/ssyPromax/StarTrait/releases/download/v1.3.0/StarTrait-v1.3.0.apk",
+            GitHubAutoUpdater.parseApkAssetPathFromHtml(
+                "<a href=\"/ssyPromax/StarTrait/releases/download/v1.3.0/StarTrait-v1.3.0.apk\" rel=\"nofollow\">APK</a>"
+            )
+        )
+        val sampleAtom = """
+            <feed>
+              <entry>
+                <id>tag:github.com,2008:Repository/1480492848/v1.3.0</id>
+                <link rel="alternate" type="text/html" href="https://github.com/ssyPromax/StarTrait/releases/tag/v1.3.0"/>
+                <title>StarTrait v1.3.0</title>
+                <content type="html">&lt;ul&gt;&lt;li&gt;修复 403 更新问题&lt;/li&gt;&lt;/ul&gt;</content>
+              </entry>
+            </feed>
+        """.trimIndent()
+        val parsed = GitHubAutoUpdater.parseAtomEntryForTag(sampleAtom, "v1.3.0")
+        assertNotNull(parsed)
+        assertEquals("StarTrait v1.3.0", parsed?.first)
+        assertTrue(parsed?.second?.contains("修复 403 更新问题") == true)
+    }
+
+    @Test
     fun githubAutoUpdater_semanticVersionComparisonIsAccurate() {
         assertTrue(GitHubAutoUpdater.isRemoteNewer("1.1.1", "v1.2.0"))
         assertTrue(GitHubAutoUpdater.isRemoteNewer("1.2.0", "v1.10.0"))

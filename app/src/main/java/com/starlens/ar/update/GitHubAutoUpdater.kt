@@ -40,13 +40,21 @@ sealed class UpdateCheckOutcome {
 /**
  * Checks `ssyPromax/StarTrait` GitHub Releases for newer versions, streams APK updates with progress,
  * and launches the Android system package installer via FileProvider.
+ *
+ * Uses GitHub REST API first and automatically falls back to non-rate-limited GitHub web endpoints
+ * (`releases/latest`, `releases/expanded_assets/<tag>`, `releases.atom`) when `api.github.com` returns
+ * HTTP 403 / 429 (e.g. unauthenticated IP rate limit on shared mobile/campus/VPN networks).
  */
 object GitHubAutoUpdater {
 
     const val GITHUB_OWNER = "ssyPromax"
     const val GITHUB_REPO = "StarTrait"
     private const val LATEST_RELEASE_API = "https://api.github.com/repos/$GITHUB_OWNER/$GITHUB_REPO/releases/latest"
+    private const val LATEST_RELEASE_WEB = "https://github.com/$GITHUB_OWNER/$GITHUB_REPO/releases/latest"
+    private const val RELEASES_ATOM_URL = "https://github.com/$GITHUB_OWNER/$GITHUB_REPO/releases.atom"
     const val RELEASES_PAGE_URL = "https://github.com/$GITHUB_OWNER/$GITHUB_REPO/releases"
+
+    private const val DEFAULT_NOTES = "包含功能优化与问题修复。"
 
     fun getCurrentVersionName(context: Context): String {
         return runCatching {
@@ -79,38 +87,57 @@ object GitHubAutoUpdater {
     }
 
     /**
-     * Queries GitHub Releases `/releases/latest` and checks if a newer APK version is published.
+     * Queries GitHub Releases for the latest version.
+     * Seamlessly falls back to GitHub web endpoints whenever `api.github.com` returns 403/429 or fails.
      */
     suspend fun checkForUpdate(context: Context): UpdateCheckOutcome = withContext(Dispatchers.IO) {
         val currentVer = getCurrentVersionName(context)
-        try {
-            val conn = (URL(LATEST_RELEASE_API).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 10_000
-                readTimeout = 12_000
-                setRequestProperty("Accept", "application/vnd.github+json")
-                setRequestProperty("User-Agent", "StarTrait-Android/$currentVer")
+
+        // 1. Try GitHub REST API first (rich metadata in 1 request when not rate-limited)
+        val apiOutcome = runCatching { checkViaGitHubApi(currentVer) }.getOrNull()
+        if (apiOutcome != null && apiOutcome !is UpdateCheckOutcome.Error) {
+            return@withContext apiOutcome
+        }
+
+        // 2. Fallback to GitHub Web endpoints (no 60 req/hr unauthenticated API 403 rate limit!)
+        val webOutcome = runCatching { checkViaGitHubWeb(currentVer) }
+            .getOrElse { e ->
+                UpdateCheckOutcome.Error("检查更新失败：${e.localizedMessage ?: "网络超时"}")
             }
 
+        if (webOutcome !is UpdateCheckOutcome.Error) {
+            return@withContext webOutcome
+        }
+
+        // If both failed, prefer the web error or API error
+        webOutcome
+    }
+
+    private fun checkViaGitHubApi(currentVer: String): UpdateCheckOutcome {
+        val conn = (URL(LATEST_RELEASE_API).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 8_000
+            readTimeout = 10_000
+            setRequestProperty("Accept", "application/vnd.github+json")
+            setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
+            setRequestProperty("User-Agent", "StarTrait-Android/$currentVer")
+        }
+        try {
             val code = conn.responseCode
             if (code != HttpURLConnection.HTTP_OK) {
-                return@withContext UpdateCheckOutcome.Error("GitHub 接口返回状态码 $code")
+                return UpdateCheckOutcome.Error("GitHub API 返回状态码 $code")
             }
 
             val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
             val json = JSONObject(body)
 
             val tagName = json.optString("tag_name", "").trim()
-            if (tagName.isEmpty()) {
-                return@withContext UpdateCheckOutcome.UpToDate(currentVer)
-            }
-
-            if (!isRemoteNewer(currentVer, tagName)) {
-                return@withContext UpdateCheckOutcome.UpToDate(currentVer)
+            if (tagName.isEmpty() || !isRemoteNewer(currentVer, tagName)) {
+                return UpdateCheckOutcome.UpToDate(currentVer)
             }
 
             val title = json.optString("name", tagName).ifBlank { tagName }
-            val notes = json.optString("body", "包含功能优化与问题修复。").ifBlank { "包含功能优化与问题修复。" }
+            val notes = json.optString("body", DEFAULT_NOTES).ifBlank { DEFAULT_NOTES }
             val htmlUrl = json.optString("html_url", RELEASES_PAGE_URL)
 
             var apkUrl: String? = null
@@ -131,7 +158,52 @@ object GitHubAutoUpdater {
                 }
             }
 
-            val info = ReleaseUpdateInfo(
+            return UpdateCheckOutcome.UpdateAvailable(
+                currentVersion = currentVer,
+                release = ReleaseUpdateInfo(
+                    tagName = tagName,
+                    versionDisplay = tagName.removePrefix("v").removePrefix("V"),
+                    title = title,
+                    releaseNotes = notes,
+                    htmlUrl = htmlUrl,
+                    apkDownloadUrl = apkUrl,
+                    apkFileName = apkName,
+                    apkSizeBytes = apkSize
+                )
+            )
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    /**
+     * Non-API fallback using `github.com/.../releases/latest` (302 redirect -> tag),
+     * `releases/expanded_assets/<tag>` (APK asset URL), and `releases.atom` (release notes).
+     * Avoids `api.github.com` HTTP 403 rate limits on shared IPs.
+     */
+    private fun checkViaGitHubWeb(currentVer: String): UpdateCheckOutcome {
+        val tagName = fetchLatestTagViaWebRedirect(currentVer)
+            ?: return UpdateCheckOutcome.Error("无法从 GitHub 获取最新版本信息")
+
+        if (!isRemoteNewer(currentVer, tagName)) {
+            return UpdateCheckOutcome.UpToDate(currentVer)
+        }
+
+        val htmlUrl = "https://github.com/$GITHUB_OWNER/$GITHUB_REPO/releases/tag/$tagName"
+        val apkAssetPath = runCatching { fetchApkAssetPathViaExpandedAssets(tagName, currentVer) }.getOrNull()
+        val apkUrl = apkAssetPath?.let { path ->
+            if (path.startsWith("http")) path else "https://github.com$path"
+        }
+        val apkName = apkAssetPath?.substringAfterLast('/')?.takeIf { it.endsWith(".apk", ignoreCase = true) }
+            ?: "StarTrait-$tagName.apk"
+
+        val atomPair = runCatching { fetchReleaseNotesViaAtom(tagName, currentVer) }.getOrNull()
+        val title = atomPair?.first?.ifBlank { tagName } ?: tagName
+        val notes = atomPair?.second?.ifBlank { DEFAULT_NOTES } ?: DEFAULT_NOTES
+
+        return UpdateCheckOutcome.UpdateAvailable(
+            currentVersion = currentVer,
+            release = ReleaseUpdateInfo(
                 tagName = tagName,
                 versionDisplay = tagName.removePrefix("v").removePrefix("V"),
                 title = title,
@@ -139,12 +211,119 @@ object GitHubAutoUpdater {
                 htmlUrl = htmlUrl,
                 apkDownloadUrl = apkUrl,
                 apkFileName = apkName,
-                apkSizeBytes = apkSize
+                apkSizeBytes = 0L
             )
-            UpdateCheckOutcome.UpdateAvailable(currentVersion = currentVer, release = info)
-        } catch (e: Exception) {
-            UpdateCheckOutcome.Error("连接 GitHub 检查更新失败：${e.localizedMessage ?: "网络超时"}")
+        )
+    }
+
+    private fun fetchLatestTagViaWebRedirect(currentVer: String): String? {
+        val conn = (URL(LATEST_RELEASE_WEB).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            instanceFollowRedirects = false
+            connectTimeout = 10_000
+            readTimeout = 12_000
+            setRequestProperty("Accept", "application/json")
+            setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android) StarTrait/$currentVer")
         }
+        try {
+            val code = conn.responseCode
+            if (code in intArrayOf(301, 302, 303, 307, 308)) {
+                val loc = conn.getHeaderField("Location") ?: return null
+                return parseTagFromLocationUrl(loc)
+            }
+            if (code == HttpURLConnection.HTTP_OK) {
+                val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                val tag = runCatching { JSONObject(body).optString("tag_name", "").trim() }.getOrNull()
+                if (!tag.isNullOrBlank()) return tag
+                return parseTagFromLocationUrl(conn.url.toString())
+            }
+            return null
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun fetchApkAssetPathViaExpandedAssets(tagName: String, currentVer: String): String? {
+        val url = "https://github.com/$GITHUB_OWNER/$GITHUB_REPO/releases/expanded_assets/$tagName"
+        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 10_000
+            readTimeout = 12_000
+            setRequestProperty("Accept", "text/html, */*")
+            setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android) StarTrait/$currentVer")
+        }
+        try {
+            if (conn.responseCode != HttpURLConnection.HTTP_OK) return null
+            val html = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            return parseApkAssetPathFromHtml(html)
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun fetchReleaseNotesViaAtom(tagName: String, currentVer: String): Pair<String, String>? {
+        val conn = (URL(RELEASES_ATOM_URL).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 8_000
+            readTimeout = 10_000
+            setRequestProperty("Accept", "application/atom+xml, application/xml, text/xml")
+            setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android) StarTrait/$currentVer")
+        }
+        try {
+            if (conn.responseCode != HttpURLConnection.HTTP_OK) return null
+            val xml = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            return parseAtomEntryForTag(xml, tagName)
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    internal fun parseTagFromLocationUrl(location: String): String? {
+        val marker = "/releases/tag/"
+        val idx = location.indexOf(marker)
+        if (idx < 0) return null
+        return location.substring(idx + marker.length)
+            .substringBefore('?')
+            .substringBefore('#')
+            .trim()
+            .takeIf { it.isNotEmpty() }
+    }
+
+    internal fun parseApkAssetPathFromHtml(html: String): String? {
+        val regex = Regex("""href="([^"]*/releases/download/[^"]+\.apk)"""", RegexOption.IGNORE_CASE)
+        return regex.find(html)?.groupValues?.getOrNull(1)
+    }
+
+    internal fun parseAtomEntryForTag(atomXml: String, tagName: String): Pair<String, String>? {
+        val entryRegex = Regex("<entry>(.*?)</entry>", setOf(RegexOption.DOT_MATCHES_ALL))
+        for (match in entryRegex.findAll(atomXml)) {
+            val entry = match.groupValues[1]
+            if (!entry.contains("/releases/tag/$tagName\"") && !entry.contains("/$tagName</id>")) continue
+            val title = Regex("<title[^>]*>(.*?)</title>", setOf(RegexOption.DOT_MATCHES_ALL))
+                .find(entry)?.groupValues?.getOrNull(1)?.let { decodeXmlEntities(it).trim() }.orEmpty()
+            val rawContent = Regex("<content[^>]*>(.*?)</content>", setOf(RegexOption.DOT_MATCHES_ALL))
+                .find(entry)?.groupValues?.getOrNull(1).orEmpty()
+            val decodedHtml = decodeXmlEntities(rawContent)
+            val plainNotes = decodedHtml
+                .replace(Regex("<li[^>]*>", RegexOption.IGNORE_CASE), "• ")
+                .replace(Regex("</(p|li|h[1-6]|div|br)\\s*>", RegexOption.IGNORE_CASE), "\n")
+                .replace(Regex("<br\\s*/?>", RegexOption.IGNORE_CASE), "\n")
+                .replace(Regex("<[^>]+>"), "")
+                .replace(Regex("\n{3,}"), "\n\n")
+                .trim()
+            return Pair(title, plainNotes)
+        }
+        return null
+    }
+
+    private fun decodeXmlEntities(s: String): String {
+        return s
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&apos;", "'")
+            .replace("&amp;", "&")
     }
 
     /**
@@ -230,7 +409,7 @@ object GitHubAutoUpdater {
                 instanceFollowRedirects = false
                 connectTimeout = 15_000
                 readTimeout = 30_000
-                setRequestProperty("User-Agent", "StarTrait-Updater/1.2")
+                setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android) StarTrait-Updater/1.2")
                 setRequestProperty("Accept", "application/octet-stream, */*")
             }
             val code = conn.responseCode
