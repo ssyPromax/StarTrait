@@ -67,11 +67,12 @@ data class FovRangeOption(
 
         fun custom(targetFovDeg: Double, toleranceRatio: Double = 0.18): FovRangeOption {
             val clamped = targetFovDeg.coerceIn(CUSTOM_MIN_FOV_DEG, CUSTOM_MAX_FOV_DEG)
-            val minF = (clamped * (1.0 - toleranceRatio)).coerceIn(CUSTOM_MIN_FOV_DEG, CUSTOM_MAX_FOV_DEG)
+            val effTol = if (clamped <= 8.0) max(toleranceRatio, 0.25) else toleranceRatio
+            val minF = (clamped * (1.0 - effTol)).coerceIn(CUSTOM_MIN_FOV_DEG, CUSTOM_MAX_FOV_DEG)
             val maxF = if (clamped < 3.0) {
-                (clamped * (1.0 + toleranceRatio)).coerceAtLeast(minF + 0.4).coerceAtMost(125.0)
+                (clamped * (1.0 + effTol)).coerceAtLeast(minF + 0.5).coerceAtMost(125.0)
             } else {
-                (clamped * (1.0 + toleranceRatio)).coerceIn(minF + 2.0, 125.0)
+                (clamped * (1.0 + effTol)).coerceIn(minF + 2.0, 125.0)
             }
             return FovRangeOption(
                 id = "custom",
@@ -229,7 +230,27 @@ object StarPlateSolver {
 
     private val wideQuadBuckets: Array<MutableList<CatalogQuad>?> by lazy { buildWideQuadIndex() }
     private val teleQuadBuckets: Array<MutableList<CatalogQuad>?> by lazy { buildTeleQuadIndex() }
+    private val deepNarrowIndex: DeepNarrowQuadIndex by lazy { buildDeepNarrowQuadIndex() }
     private val catalogTriangles: List<CatalogTriangle> by lazy { buildTriangleIndex() }
+
+    /**
+     * Compact CSR primitive-array quad hash index over ~37k uniformly distributed Tycho-2 stars (V <= 8.5)
+     * with scale-matched neighbor radius (0.35°..2.4°), enabling fast offline blind solving for 0.5°..9° telescope/eyepiece FOVs.
+     */
+    private class DeepNarrowQuadIndex(
+        val stars: List<StarEntry>,
+        val qA: IntArray,
+        val qB: IntArray,
+        val qC: IntArray,
+        val qD: IntArray,
+        val qXC: FloatArray,
+        val qYC: FloatArray,
+        val qXD: FloatArray,
+        val qYD: FloatArray,
+        val qAng: FloatArray,
+        val bucketOffsets: IntArray,
+        val bucketOrder: IntArray
+    )
 
     private fun hashBin(v: Float, minVal: Float, maxVal: Float): Int {
         val norm = (v - minVal) / (maxVal - minVal)
@@ -381,6 +402,221 @@ object StarPlateSolver {
             insertNeighborQuads(buckets, vecs, anchor, teleNbrs, seenKeys, minAng = 1.2f, maxAng = 14.0f)
         }
         return buckets
+    }
+
+    private fun buildDeepNarrowQuadIndex(): DeepNarrowQuadIndex {
+        val allDeep = Tycho2Catalog.extractAllSkyBrightStars(8.5f)
+        val raCells = 180
+        val decCells = 90
+        val cellCnt = IntArray(raCells * decCells)
+        val idxStars = ArrayList<StarEntry>(38_000)
+        val grid = Array(72 * 36) { ArrayList<Int>(16) }
+
+        for (s in allDeep) {
+            val raDeg = s.raHours * 15.0
+            val decDeg = s.decDeg
+            val rc = (raDeg / 2.0).toInt().coerceIn(0, raCells - 1)
+            val dc = ((decDeg + 90.0) / 2.0).toInt().coerceIn(0, decCells - 1)
+            val cid = dc * raCells + rc
+            if (cellCnt[cid] >= 3) continue
+            cellCnt[cid]++
+            val id = idxStars.size
+            idxStars.add(s)
+            val gRa = (raDeg / 5.0).toInt().coerceIn(0, 71)
+            val gDec = ((decDeg + 90.0) / 5.0).toInt().coerceIn(0, 35)
+            grid[gDec * 72 + gRa].add(id)
+        }
+
+        val n = idxStars.size
+        val vx = DoubleArray(n)
+        val vy = DoubleArray(n)
+        val vz = DoubleArray(n)
+        for (i in 0 until n) {
+            val v = idxStars[i].j2000Vec
+            vx[i] = v.x
+            vy[i] = v.y
+            vz[i] = v.z
+        }
+
+        var cap = 420_000
+        var qA = IntArray(cap)
+        var qB = IntArray(cap)
+        var qC = IntArray(cap)
+        var qD = IntArray(cap)
+        var qXC = FloatArray(cap)
+        var qYC = FloatArray(cap)
+        var qXD = FloatArray(cap)
+        var qYD = FloatArray(cap)
+        var qAng = FloatArray(cap)
+        var qBucket = IntArray(cap)
+        var qCount = 0
+
+        val seen = HashSet<Long>(420_000)
+        val minCos = cos(Math.toRadians(2.45))
+        val maxCos = cos(Math.toRadians(0.32))
+        val cand = ArrayList<Int>(32)
+        val ids = IntArray(4)
+        val s4 = IntArray(4)
+
+        for (a in 0 until n) {
+            val sa = idxStars[a]
+            val gRa = ((sa.raHours * 15.0) / 5.0).toInt().coerceIn(0, 71)
+            val gDec = ((sa.decDeg + 90.0) / 5.0).toInt().coerceIn(0, 35)
+            val raSpan = when {
+                abs(sa.decDeg) > 75.0 -> 36
+                abs(sa.decDeg) > 55.0 -> 2
+                else -> 1
+            }
+
+            cand.clear()
+            for (dd in -1..1) {
+                val nd = gDec + dd
+                if (nd !in 0 until 36) continue
+                for (dr in -raSpan..raSpan) {
+                    val nr = (gRa + dr + 72) % 72
+                    val cellList = grid[nd * 72 + nr]
+                    for (idx in cellList.indices) {
+                        val j = cellList[idx]
+                        if (j == a) continue
+                        val dot = vx[a] * vx[j] + vy[a] * vy[j] + vz[a] * vz[j]
+                        if (dot in minCos..maxCos) cand.add(j)
+                    }
+                }
+            }
+            if (cand.size < 3) continue
+            cand.sort()
+            val m = min(7, cand.size)
+
+            for (i in 0 until m - 2) {
+                for (j in i + 1 until m - 1) {
+                    for (k in j + 1 until m) {
+                        ids[0] = a
+                        ids[1] = cand[i]
+                        ids[2] = cand[j]
+                        ids[3] = cand[k]
+                        s4[0] = ids[0]; s4[1] = ids[1]; s4[2] = ids[2]; s4[3] = ids[3]
+                        s4.sort()
+                        val key = (s4[0].toLong() shl 48) or (s4[1].toLong() shl 32) or (s4[2].toLong() shl 16) or s4[3].toLong()
+                        if (!seen.add(key)) continue
+
+                        var minD = 2.0
+                        var pA = 0
+                        var pB = 1
+                        for (u in 0 until 4) {
+                            for (w in u + 1 until 4) {
+                                val d = vx[ids[u]] * vx[ids[w]] + vy[ids[u]] * vy[ids[w]] + vz[ids[u]] * vz[ids[w]]
+                                if (d < minD) {
+                                    minD = d
+                                    pA = u
+                                    pB = w
+                                }
+                            }
+                        }
+                        val angDeg = Math.toDegrees(acos(minD.coerceIn(-1.0, 1.0))).toFloat()
+                        if (angDeg < 0.35f || angDeg > 3.6f) continue
+
+                        var o0 = -1
+                        var o1 = -1
+                        for (u in 0 until 4) {
+                            if (u != pA && u != pB) {
+                                if (o0 < 0) o0 = u else o1 = u
+                            }
+                        }
+                        var idA = ids[pA]
+                        var idB = ids[pB]
+                        var idC = ids[o0]
+                        var idD = ids[o1]
+
+                        var mx = vx[idA] + vx[idB]
+                        var my = vy[idA] + vy[idB]
+                        var mz = vz[idA] + vz[idB]
+                        val ml = sqrt(mx * mx + my * my + mz * mz)
+                        if (ml < 1e-12) continue
+                        mx /= ml; my /= ml; mz /= ml
+
+                        val dA = vx[idA] * mx + vy[idA] * my + vz[idA] * mz
+                        val dB = vx[idB] * mx + vy[idB] * my + vz[idB] * mz
+                        val dC = vx[idC] * mx + vy[idC] * my + vz[idC] * mz
+                        val dD = vx[idD] * mx + vy[idD] * my + vz[idD] * mz
+                        if (dA <= 0.3 || dB <= 0.3 || dC <= 0.3 || dD <= 0.3) continue
+
+                        val tAx = vx[idA] / dA - mx; val tAy = vy[idA] / dA - my; val tAz = vz[idA] / dA - mz
+                        val tBx = vx[idB] / dB - mx; val tBy = vy[idB] / dB - my; val tBz = vz[idB] / dB - mz
+                        val tCx = vx[idC] / dC - mx; val tCy = vy[idC] / dC - my; val tCz = vz[idC] / dC - mz
+                        val tDx = vx[idD] / dD - mx; val tDy = vy[idD] / dD - my; val tDz = vz[idD] / dD - mz
+
+                        val ux = tBx - tAx; val uy = tBy - tAy; val uz = tBz - tAz
+                        val u2 = ux * ux + uy * uy + uz * uz
+                        if (u2 < 1e-10) continue
+                        val pvx = my * uz - mz * uy
+                        val pvy = mz * ux - mx * uz
+                        val pvz = mx * uy - my * ux
+
+                        var xC = ((tCx - tAx) * ux + (tCy - tAy) * uy + (tCz - tAz) * uz) / u2
+                        var yC = ((tCx - tAx) * pvx + (tCy - tAy) * pvy + (tCz - tAz) * pvz) / u2
+                        var xD = ((tDx - tAx) * ux + (tDy - tAy) * uy + (tDz - tAz) * uz) / u2
+                        var yD = ((tDx - tAx) * pvx + (tDy - tAy) * pvy + (tDz - tAz) * pvz) / u2
+
+                        if ((xC - 0.5) * (xC - 0.5) + yC * yC > 0.30 || (xD - 0.5) * (xD - 0.5) + yD * yD > 0.30) continue
+                        if (xC + xD > 1.0) {
+                            val tmp = idA; idA = idB; idB = tmp
+                            xC = 1.0 - xC; yC = -yC
+                            xD = 1.0 - xD; yD = -yD
+                        }
+                        if (xC > xD) {
+                            val tmp = idC; idC = idD; idD = tmp
+                            val tx = xC; xC = xD; xD = tx
+                            val ty = yC; yC = yD; yD = ty
+                        }
+
+                        if (qCount >= cap) {
+                            cap *= 2
+                            qA = qA.copyOf(cap); qB = qB.copyOf(cap); qC = qC.copyOf(cap); qD = qD.copyOf(cap)
+                            qXC = qXC.copyOf(cap); qYC = qYC.copyOf(cap); qXD = qXD.copyOf(cap); qYD = qYD.copyOf(cap)
+                            qAng = qAng.copyOf(cap); qBucket = qBucket.copyOf(cap)
+                        }
+                        val fxC = xC.toFloat(); val fyC = yC.toFloat()
+                        val fxD = xD.toFloat(); val fyD = yD.toFloat()
+                        qA[qCount] = idA; qB[qCount] = idB; qC[qCount] = idC; qD[qCount] = idD
+                        qXC[qCount] = fxC; qYC[qCount] = fyC; qXD[qCount] = fxD; qYD[qCount] = fyD
+                        qAng[qCount] = angDeg
+                        qBucket[qCount] = bucketKey(
+                            hashBin(fxC, -0.05f, 1.05f),
+                            hashBin(fyC, -0.56f, 0.56f),
+                            hashBin(fxD, -0.05f, 1.05f),
+                            hashBin(fyD, -0.56f, 0.56f)
+                        )
+                        qCount++
+                    }
+                }
+            }
+        }
+
+        val numBuckets = HASH_BINS * HASH_BINS * HASH_BINS * HASH_BINS
+        val counts = IntArray(numBuckets)
+        for (i in 0 until qCount) counts[qBucket[i]]++
+        val offsets = IntArray(numBuckets + 1)
+        for (i in 0 until numBuckets) offsets[i + 1] = offsets[i] + counts[i]
+        val order = IntArray(qCount)
+        val cursor = offsets.copyOf()
+        for (i in 0 until qCount) {
+            order[cursor[qBucket[i]]++] = i
+        }
+
+        return DeepNarrowQuadIndex(
+            stars = idxStars,
+            qA = qA.copyOf(qCount),
+            qB = qB.copyOf(qCount),
+            qC = qC.copyOf(qCount),
+            qD = qD.copyOf(qCount),
+            qXC = qXC.copyOf(qCount),
+            qYC = qYC.copyOf(qCount),
+            qXD = qXD.copyOf(qCount),
+            qYD = qYD.copyOf(qCount),
+            qAng = qAng.copyOf(qCount),
+            bucketOffsets = offsets,
+            bucketOrder = order
+        )
     }
 
     private fun insertNeighborQuads(
@@ -696,7 +932,7 @@ object StarPlateSolver {
         // ==================== STAGE B: Physically Isolated Narrow Telephoto Tycho-2 Index (FOV < 27°) ====================
         // Runs whenever Stage A did not achieve a strong wide-field lock (logOdds >= 38 & >= 7 indep inliers) AND narrow FOV is allowed!
         if ((bestSolution == null || bestSolution.logOdds < 38.0 || bestSolution.independentInliers < 7) &&
-            minAllowedFov <= 27.0 && seeds.size >= 4
+            minAllowedFov <= 27.0 && maxAllowedFov > 8.5 && seeds.size >= 4
         ) {
             val teleTrials = buildTeleTrialFovs(fovOption, exifHorizontalFovDeg, isExplicitUserFov)
             if (teleTrials.isNotEmpty()) {
@@ -717,6 +953,30 @@ object StarPlateSolver {
                 if (teleSol != null && (bestSolution == null || teleSol.logOdds > bestSolution.logOdds)) {
                     bestSolution = teleSol
                 }
+            }
+        }
+
+        // ==================== STAGE B2: Deep Narrow-Field Tycho-2 Index (FOV <= 9.5°, V <= 8.5) ====================
+        // Enables blind plate solving of telescope/eyepiece/binocular photos (0.5°..9°) where V<=5.3 stars are too sparse!
+        if ((bestSolution == null || bestSolution.logOdds < 28.0 || bestSolution.independentInliers < 6) &&
+            minAllowedFov <= 9.5 && blobs.size >= 4
+        ) {
+            val deepSeeds = blobs.take(min(22, blobs.size))
+            val deepTrialFov = ((minAllowedFov + min(9.5, maxAllowedFov)) * 0.5).coerceIn(0.6, 8.5)
+            val deepMinBound = max(0.35, minAllowedFov * 0.65)
+            val deepMaxBound = min(11.5, max(maxAllowedFov * 1.35, deepTrialFov * 1.45))
+            val deepSol = searchDeepNarrowTable(
+                index = deepNarrowIndex,
+                seeds = deepSeeds,
+                allBlobs = blobs,
+                imageWidth = imageWidth,
+                imageHeight = imageHeight,
+                trialFovDeg = deepTrialFov,
+                minFovBound = deepMinBound,
+                maxFovBound = deepMaxBound
+            )
+            if (deepSol != null && (bestSolution == null || deepSol.logOdds > bestSolution.logOdds)) {
+                bestSolution = deepSol
             }
         }
 
@@ -931,6 +1191,104 @@ object StarPlateSolver {
         return best
     }
 
+    private fun searchDeepNarrowTable(
+        index: DeepNarrowQuadIndex,
+        seeds: List<DetectedStarBlob>,
+        allBlobs: List<DetectedStarBlob>,
+        imageWidth: Int,
+        imageHeight: Int,
+        trialFovDeg: Double,
+        minFovBound: Double,
+        maxFovBound: Double
+    ): CameraSolution? {
+        val centerX = imageWidth * 0.5
+        val centerY = imageHeight * 0.5
+        val topN = seeds.size
+        if (topN < 4) return null
+
+        var best: CameraSolution? = null
+        val focalPx = (imageWidth * 0.5) / tan(Math.toRadians(trialFovDeg.coerceAtLeast(0.2) * 0.5))
+
+        for (mirrored in listOf(false, true)) {
+            if (mirrored && best != null && best.logOdds >= 35.0 && best.independentInliers >= 12) break
+
+            val camVecs = Array(topN) { i ->
+                pixelToCamVec(seeds[i].x, seeds[i].y, centerX, centerY, focalPx, 0.0, mirrored)
+            }
+
+            for (i0 in 0 until topN - 3) {
+                for (i1 in i0 + 1 until topN - 2) {
+                    for (i2 in i1 + 1 until topN - 1) {
+                        for (i3 in i2 + 1 until topN) {
+                            val pq = computeCanonicalQuad(camVecs, i0, i1, i2, i3, minAngleDeg = 0.28f, maxAngleDeg = 4.2f) ?: continue
+
+                            val tolHash = 0.022f
+                            val b0Min = hashBin(pq.xC - tolHash, -0.05f, 1.05f)
+                            val b0Max = hashBin(pq.xC + tolHash, -0.05f, 1.05f)
+                            val b1Min = hashBin(pq.yC - tolHash, -0.56f, 0.56f)
+                            val b1Max = hashBin(pq.yC + tolHash, -0.56f, 0.56f)
+                            val b2Min = hashBin(pq.xD - tolHash, -0.05f, 1.05f)
+                            val b2Max = hashBin(pq.xD + tolHash, -0.05f, 1.05f)
+                            val b3Min = hashBin(pq.yD - tolHash, -0.56f, 0.56f)
+                            val b3Max = hashBin(pq.yD + tolHash, -0.56f, 0.56f)
+
+                            val minScaleAng = pq.angleABDeg * 0.65f
+                            val maxScaleAng = pq.angleABDeg * 1.42f
+
+                            for (b0 in b0Min..b0Max) {
+                                for (b1 in b1Min..b1Max) {
+                                    for (b2 in b2Min..b2Max) {
+                                        for (b3 in b3Min..b3Max) {
+                                            val bk = bucketKey(b0, b1, b2, b3)
+                                            val start = index.bucketOffsets[bk]
+                                            val end = index.bucketOffsets[bk + 1]
+                                            for (ptr in start until end) {
+                                                val qi = index.bucketOrder[ptr]
+                                                val cAng = index.qAng[qi]
+                                                if (cAng < minScaleAng || cAng > maxScaleAng) continue
+                                                val dxC = index.qXC[qi] - pq.xC
+                                                val dyC = index.qYC[qi] - pq.yC
+                                                val dxD = index.qXD[qi] - pq.xD
+                                                val dyD = index.qYD[qi] - pq.yD
+                                                if (dxC * dxC + dyC * dyC + dxD * dxD + dyD * dyD > 0.00065f) continue
+
+                                                val sol = verifyAndRefineBayesian(
+                                                    seedBlobs = arrayOf(seeds[pq.posA], seeds[pq.posB], seeds[pq.posC], seeds[pq.posD]),
+                                                    catStars = arrayOf(
+                                                        index.stars[index.qA[qi]],
+                                                        index.stars[index.qB[qi]],
+                                                        index.stars[index.qC[qi]],
+                                                        index.stars[index.qD[qi]]
+                                                    ),
+                                                    allBlobs = allBlobs,
+                                                    imageWidth = imageWidth,
+                                                    imageHeight = imageHeight,
+                                                    initialFocalPx = focalPx,
+                                                    minFovBound = minFovBound,
+                                                    maxFovBound = maxFovBound,
+                                                    mirroredX = mirrored
+                                                ) ?: continue
+
+                                                if (best == null || sol.logOdds > best.logOdds) {
+                                                    best = sol
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if (best != null && best.logOdds >= 48.0 && best.independentInliers >= 12) break
+                        }
+                        if (best != null && best.logOdds >= 48.0 && best.independentInliers >= 12) break
+                    }
+                    if (best != null && best.logOdds >= 48.0 && best.independentInliers >= 12) break
+                }
+                if (best != null && best.logOdds >= 48.0 && best.independentInliers >= 12) break
+            }
+        }
+        return best
+    }
+
     private fun verifyAndRefineBayesian(
         seedBlobs: Array<DetectedStarBlob>,
         catStars: Array<StarEntry>,
@@ -949,7 +1307,7 @@ object StarPlateSolver {
 
         val skyAngleRad = Math.toRadians(catStars[0].j2000Vec.angularSeparationDeg(catStars[1].j2000Vec))
         val pixDist = hypot((seedBlobs[0].x - seedBlobs[1].x).toDouble(), (seedBlobs[0].y - seedBlobs[1].y).toDouble())
-        if (skyAngleRad < 0.008 || pixDist < 14.0) return null
+        if (skyAngleRad < 0.002 || pixDist < 12.0) return null
 
         var focalPx = ((pixDist * 0.5) / tan(skyAngleRad * 0.5)) * 0.68 + initialFocalPx * 0.32
         var radialK1 = 0.0
@@ -972,13 +1330,18 @@ object StarPlateSolver {
         val seedIdSet = HashSet<String>(6)
         for (cs in catStars) seedIdSet.add(cs.id)
 
-        val activeBlobLimit = min(85, allBlobs.size)
+        val isDeepNarrow = impliedFov < 10.0
+        val activeBlobLimit = min(if (isDeepNarrow) 180 else 85, allBlobs.size)
         var logOdds = 0.0
         var totalInliers = 0
         var independentInliers = 0
 
         repeat(2) { pass ->
-            val tolPx = if (pass == 0) max(6.5, maxDim * 0.015) else max(4.2, maxDim * 0.0088)
+            val tolPx = if (pass == 0) {
+                if (isDeepNarrow) max(6.0, maxDim * 0.009) else max(6.5, maxDim * 0.015)
+            } else {
+                if (isDeepNarrow) max(4.5, maxDim * 0.0065) else max(4.2, maxDim * 0.0088)
+            }
             val tolSq = tolPx * tolPx
 
             val curFovDeg = Math.toDegrees(2.0 * atan((imageWidth * 0.5) / focalPx))
@@ -989,16 +1352,19 @@ object StarPlateSolver {
             val diagHalfDeg = Math.toDegrees(diagHalfRad)
             val minCos = cos(diagHalfRad.coerceAtMost(1.48))
 
-            val candidateStars: List<StarEntry> = if (curFovDeg < 22.0) {
-                Tycho2Catalog.queryCone(centerSky, diagHalfDeg, maxMag = 6.2f, maxResults = 48)
-            } else {
-                wideVerifyStars
-            }
             val magLimit = when {
+                curFovDeg < 6.5 -> 9.8f
+                curFovDeg < 10.5 -> 8.6f
                 curFovDeg < 22.0 -> 6.2f
                 curFovDeg < 35.0 -> 4.90f
                 curFovDeg < 58.0 -> 4.65f
                 else -> 4.35f
+            }
+            val candidateStars: List<StarEntry> = if (curFovDeg < 22.0) {
+                val maxRes = if (curFovDeg < 10.5) 140 else 48
+                Tycho2Catalog.queryCone(centerSky, diagHalfDeg, maxMag = magLimit, maxResults = maxRes)
+            } else {
+                wideVerifyStars
             }
 
             val matchedBlobPts = ArrayList<DetectedStarBlob>(36)
@@ -1025,7 +1391,8 @@ object StarPlateSolver {
                 // cannot accumulate random coincidences!
                 if (!seedIdSet.contains(star.id)) {
                     testedNonSeedInFrame++
-                    if (testedNonSeedInFrame > 46) break
+                    val maxTest = if (isDeepNarrow) 120 else 46
+                    if (testedNonSeedInFrame > maxTest) break
                 }
 
                 val isVeryBrightInterior = star.magnitude <= 2.3f &&
@@ -1053,7 +1420,7 @@ object StarPlateSolver {
                     val b = allBlobs[bestBi]
                     matchedBlobPts.add(b)
                     matchedSky.add(star.j2000Vec)
-                    val w = (7.2 - star.magnitude.coerceIn(-1.5f, 6.5f)).toDouble()
+                    val w = (10.8 - star.magnitude.coerceIn(-1.5f, 10.0f)).toDouble()
                     weights.add(w)
 
                     if (!seedIdSet.contains(star.id)) {
@@ -1104,7 +1471,7 @@ object StarPlateSolver {
                     rhs2 += w * r2 * dotTP
                 }
 
-                if (totalInliers >= 8) {
+                if (totalInliers >= 8 && !isDeepNarrow) {
                     val det = a11 * a22 - a12 * a12
                     if (det > 1e-9) {
                         val alpha = (a22 * rhs1 - a12 * rhs2) / det
