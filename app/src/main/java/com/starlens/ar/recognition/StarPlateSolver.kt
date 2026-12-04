@@ -30,7 +30,7 @@ data class FovRangeOption(
         val STANDARD = FovRangeOption("standard", "标准/人像", "26°~52° (35~70mm)", 25.0, 54.0)
         val TELEPHOTO = FovRangeOption("telephoto", "长焦深空", "5°~26° (85~350mm)", 5.0, 27.0)
 
-        val presets: List<FovRangeOption> = listOf(AUTO, PHONE_MAIN, ULTRA_WIDE, STANDARD, TELEPHOTO)
+        val presets: List<FovRangeOption> = listOf(AUTO, ULTRA_WIDE, PHONE_MAIN, STANDARD, TELEPHOTO)
 
         /**
          * Maps normalized slider position [fraction] in [0, 1] to FOV in [0°, 115°] on a shifted exponential axis:
@@ -908,12 +908,15 @@ object StarPlateSolver {
         val maxAllowedFov = fovOption.maxFovDeg
 
         val seeds = StarImageDetector.selectUniformizedSeeds(blobs, imageWidth, imageHeight, maxSeeds = 21)
-        var bestSolution: CameraSolution? = null
+        val minIndep = if (blobs.size <= 5) 1 else 2
+        val candidates = ArrayList<CameraSolution>(24)
+        var traversedFovCount = 0
 
-        // ==================== STAGE A: Pure Bright-Star Wide/Standard Quad Index (FOV >= 22°) ====================
+        // ==================== STAGE A: Pure Bright-Star Wide/Standard Quad Index (FOV >= 22°, descending) ====================
         if (maxAllowedFov >= 22.0 && seeds.size >= 4) {
             val wideTrials = buildWideTrialFovs(fovOption, exifHorizontalFovDeg, isExplicitUserFov)
-            bestSolution = searchQuadTable(
+            traversedFovCount += wideTrials.size
+            val wideCandidates = searchQuadTableAllTrials(
                 buckets = wideQuadBuckets,
                 indexCatalog = wideIndexStars,
                 seeds = seeds,
@@ -927,16 +930,16 @@ object StarPlateSolver {
                 maxQuadAng = 62.0f,
                 scaleRelTol = if (isExplicitUserFov) 0.16f else 0.22f
             )
+            candidates.addAll(wideCandidates)
         }
 
-        // ==================== STAGE B: Physically Isolated Narrow Telephoto Tycho-2 Index (FOV < 27°) ====================
-        // Runs whenever Stage A did not achieve a strong wide-field lock (logOdds >= 38 & >= 7 indep inliers) AND narrow FOV is allowed!
-        if ((bestSolution == null || bestSolution.logOdds < 38.0 || bestSolution.independentInliers < 7) &&
-            minAllowedFov <= 27.0 && maxAllowedFov > 8.5 && seeds.size >= 4
-        ) {
+        // ==================== STAGE B: Narrow Telephoto Index (6°..27°, descending) ====================
+        // Always traversed in AUTO blind mode AND whenever the selected FOV preset overlaps <= 27°
+        if (minAllowedFov <= 27.0 && maxAllowedFov > 6.0 && seeds.size >= 4) {
             val teleTrials = buildTeleTrialFovs(fovOption, exifHorizontalFovDeg, isExplicitUserFov)
             if (teleTrials.isNotEmpty()) {
-                val teleSol = searchQuadTable(
+                traversedFovCount += teleTrials.size
+                val teleCandidates = searchQuadTableAllTrials(
                     buckets = teleQuadBuckets,
                     indexCatalog = teleIndexStars,
                     seeds = seeds,
@@ -950,18 +953,55 @@ object StarPlateSolver {
                     maxQuadAng = 14.0f,
                     scaleRelTol = if (isExplicitUserFov) 0.16f else 0.22f
                 )
-                if (teleSol != null && (bestSolution == null || teleSol.logOdds > bestSolution.logOdds)) {
-                    bestSolution = teleSol
+                candidates.addAll(teleCandidates)
+            }
+        }
+
+        // ==================== STAGE B2: Deep Narrow-Field Tycho-2 Index (0°..9.5°, descending) ====================
+        // Always traversed in AUTO blind mode AND whenever the selected FOV preset overlaps <= 9.5°
+        if (blobs.size >= 4 && (!isExplicitUserFov || minAllowedFov <= 9.5)) {
+            val deepSeeds = StarImageDetector.selectUniformizedSeeds(blobs, imageWidth, imageHeight, maxSeeds = 24)
+            val deepTrials: List<Double>
+            val deepMinBound: Double
+            val deepMaxBound: Double
+            if (!isExplicitUserFov) {
+                deepTrials = listOf(5.5, 3.6, 2.0, 1.0)
+                deepMinBound = 0.25
+                deepMaxBound = 6.8
+            } else {
+                val hi = min(9.5, maxAllowedFov)
+                val lo = max(0.4, minAllowedFov)
+                deepTrials = sampleDescendingFovs(lo, hi, steps = if (hi - lo > 2.5) 4 else 2)
+                deepMinBound = max(0.25, minAllowedFov * 0.65)
+                deepMaxBound = min(11.5, max(maxAllowedFov * 1.35, hi * 1.35))
+            }
+
+            traversedFovCount += deepTrials.size
+            for (trialFov in deepTrials) {
+                val deepSol = searchDeepNarrowTable(
+                    index = deepNarrowIndex,
+                    seeds = deepSeeds,
+                    allBlobs = blobs,
+                    imageWidth = imageWidth,
+                    imageHeight = imageHeight,
+                    trialFovDeg = trialFov,
+                    minFovBound = deepMinBound,
+                    maxFovBound = deepMaxBound
+                )
+                if (deepSol != null) {
+                    candidates.add(deepSol)
                 }
             }
         }
 
-        // ==================== STAGE C: 3-Star Spherical Triangle Fallback (> 22°) ====================
-        if ((bestSolution == null || bestSolution.logOdds < 13.5) && maxAllowedFov >= 22.0) {
+        // ==================== STAGE C: 3-Star Spherical Triangle Fallback (> 22°, descending) ====================
+        val prelimBest = evaluateMostProbableSolution(candidates, minIndep)
+        if ((prelimBest == null || prelimBest.logOdds < 18.0) && maxAllowedFov >= 22.0) {
             val centerX = imageWidth * 0.5
             val centerY = imageHeight * 0.5
             val triTop = min(9, seeds.size)
-            val triFovs = listOf(62.0, 42.0, 28.0, 82.0).filter { it in (minAllowedFov * 0.85)..(maxAllowedFov * 1.15) }
+            val triFovs = listOf(82.0, 62.0, 42.0, 28.0)
+                .filter { it in (minAllowedFov * 0.85)..(maxAllowedFov * 1.15) }
                 .ifEmpty { listOf((minAllowedFov + maxAllowedFov) * 0.5) }
 
             for (fovDeg in triFovs) {
@@ -969,6 +1009,7 @@ object StarPlateSolver {
                 val camVecs = Array(triTop) { i ->
                     pixelToCamVec(seeds[i].x, seeds[i].y, centerX, centerY, focalPx, 0.0, false)
                 }
+                var triBest: CameraSolution? = null
                 for (i0 in 0 until triTop - 2) {
                     for (i1 in i0 + 1 until triTop - 1) {
                         for (i2 in i1 + 1 until triTop) {
@@ -990,80 +1031,71 @@ object StarPlateSolver {
                                     mirroredX = false
                                 ) ?: continue
 
-                                if (bestSolution == null || sol.logOdds > bestSolution.logOdds) {
-                                    bestSolution = sol
+                                if (triBest == null || scoreSolutionProbability(sol) > scoreSolutionProbability(triBest)) {
+                                    triBest = sol
                                 }
                             }
                         }
                     }
                 }
+                if (triBest != null) candidates.add(triBest)
             }
         }
 
-        // ==================== STAGE B2: Deep Narrow-Field Tycho-2 Index (0°..6° auto fallback when conf < 95%, or explicit <= 9.5°) ====================
-        val currentConf = bestSolution?.let { computeConfidencePercent(it.logOdds) } ?: 0
-        val shouldTryDeepNarrow = blobs.size >= 4 && if (!isExplicitUserFov) {
-            // AUTO blind solve: >6° was tried first; if confidence < 95%, continue trying 0°..6°!
-            bestSolution == null || currentConf < 95
-        } else {
-            minAllowedFov <= 9.5 && (bestSolution == null || currentConf < 95)
-        }
-
-        if (shouldTryDeepNarrow) {
-            val deepSeeds = StarImageDetector.selectUniformizedSeeds(blobs, imageWidth, imageHeight, maxSeeds = 24)
-            val deepTrials: List<Double>
-            val deepMinBound: Double
-            val deepMaxBound: Double
-            if (!isExplicitUserFov) {
-                deepTrials = listOf(4.2, 1.8)
-                deepMinBound = 0.25
-                deepMaxBound = 6.5
-            } else {
-                val trial = ((minAllowedFov + min(9.5, maxAllowedFov)) * 0.5).coerceIn(0.6, 8.5)
-                deepTrials = listOf(trial)
-                deepMinBound = max(0.25, minAllowedFov * 0.65)
-                deepMaxBound = min(11.5, max(maxAllowedFov * 1.35, trial * 1.45))
-            }
-
-            for (trialFov in deepTrials) {
-                val deepSol = searchDeepNarrowTable(
-                    index = deepNarrowIndex,
-                    seeds = deepSeeds,
-                    allBlobs = blobs,
-                    imageWidth = imageWidth,
-                    imageHeight = imageHeight,
-                    trialFovDeg = trialFov,
-                    minFovBound = deepMinBound,
-                    maxFovBound = deepMaxBound
-                )
-                if (deepSol != null && (bestSolution == null || deepSol.logOdds > bestSolution.logOdds)) {
-                    bestSolution = deepSol
-                }
-                if (bestSolution != null && computeConfidencePercent(bestSolution.logOdds) >= 95) break
-            }
-        }
-
-        val winner = bestSolution
-        val minIndep = if (blobs.size <= 5) 1 else 2
-        if (winner == null || winner.independentInliers < minIndep || winner.logOdds < 13.5) {
+        // ==================== Final Evaluation Across All Traversed FOV Candidates ====================
+        val validCandidates = candidates.filter { it.independentInliers >= minIndep && it.logOdds >= 13.5 }
+        val winner = evaluateMostProbableSolution(validCandidates, minIndep)
+        if (winner == null) {
             val hint = if (isExplicitUserFov) {
-                "当前锁定视场为【${fovOption.label} (${FovRangeOption.formatFovDeg(fovOption.minFovDeg)}~${FovRangeOption.formatFovDeg(fovOption.maxFovDeg)})】，若不确定拍摄镜头焦距，可切换为【自动盲解】重试。"
+                "已遍历【${fovOption.label} (${FovRangeOption.formatFovDeg(fovOption.minFovDeg)}~${FovRangeOption.formatFovDeg(fovOption.maxFovDeg)})】共 $traversedFovCount 个视场取值，若不确定拍摄镜头焦距，可切换为【自动盲解】重试。"
             } else {
-                "若该图经过裁剪或对比度极低，可在上方手动选择对应的【视场/焦段】（如手机主摄、标准或长焦）大幅提升锁定率。"
+                "盲测已从大到小遍历全视场共 $traversedFovCount 个取值，但未达到安全置信阈值。若照片经过裁剪或对比度极低，可尝试手动指定焦段。"
             }
             return failedResult(
                 blobs.size,
-                "检测到 ${blobs.size} 个有效星点，但天球几何似然未达安全阈值。$hint"
+                "检测到 ${blobs.size} 个有效星点，天球几何似然未达安全阈值。$hint"
             )
         }
 
-        return buildAdaptiveTycho2Result(
+        val result = buildAdaptiveTycho2Result(
             solution = winner,
             blobs = blobs,
             imageWidth = imageWidth,
             imageHeight = imageHeight,
             maxDim = max(imageWidth, imageHeight).toDouble()
         )
+        val evalPrefix = if (!isExplicitUserFov) {
+            "盲测已由大到小遍历全视场（$traversedFovCount 档，评估 ${validCandidates.size} 个候选后择优，最可能视场 ${"%.1f°".format(result.horizontalFovDeg)}）· "
+        } else {
+            "已遍历【${fovOption.label}】全部 $traversedFovCount 档视场取值 · "
+        }
+        return result.copy(statusMessage = evalPrefix + result.statusMessage)
+    }
+
+    private fun scoreSolutionProbability(sol: CameraSolution): Double {
+        return sol.logOdds + sol.independentInliers * 1.35 + min(sol.totalInliers, 40) * 0.25
+    }
+
+    private fun evaluateMostProbableSolution(
+        candidates: List<CameraSolution>,
+        minIndep: Int
+    ): CameraSolution? {
+        return candidates
+            .filter { it.independentInliers >= minIndep && it.logOdds >= 13.5 }
+            .maxByOrNull { scoreSolutionProbability(it) }
+    }
+
+    private fun sampleDescendingFovs(minFov: Double, maxFov: Double, steps: Int): List<Double> {
+        val lo = min(minFov, maxFov)
+        val hi = max(minFov, maxFov)
+        if (steps <= 1 || hi - lo < 0.2) return listOf((lo + hi) * 0.5)
+        val list = ArrayList<Double>(steps)
+        for (i in 0 until steps) {
+            val frac = i.toDouble() / (steps - 1).toDouble()
+            val v = hi - (hi - lo) * frac
+            list.add((v * 10.0).roundToInt() / 10.0)
+        }
+        return list.distinct()
     }
 
     private fun buildWideTrialFovs(
@@ -1071,23 +1103,27 @@ object StarPlateSolver {
         exifFov: Double?,
         isExplicitUserFov: Boolean
     ): List<Double> {
-        val set = LinkedHashSet<Double>()
         if (isExplicitUserFov) {
-            val mid = (fovOption.minFovDeg + fovOption.maxFovDeg) * 0.5
-            val q1 = fovOption.minFovDeg * 0.7 + fovOption.maxFovDeg * 0.3
-            val q3 = fovOption.minFovDeg * 0.3 + fovOption.maxFovDeg * 0.7
-            for (f in listOf(mid, q1, q3)) {
-                if (f >= 21.0) set.add(f)
+            val lo = max(21.0, fovOption.minFovDeg)
+            val hi = min(122.0, fovOption.maxFovDeg)
+            if (lo > hi) return emptyList()
+            val span = hi - lo
+            val steps = when {
+                span >= 28.0 -> 5
+                span >= 14.0 -> 4
+                else -> 3
             }
-            return set.toList()
+            return sampleDescendingFovs(lo, hi, steps)
         }
+        val set = LinkedHashSet<Double>()
         if (exifFov != null && exifFov in 20.0..125.0) {
+            set.add((exifFov * 1.12).coerceIn(21.0, 120.0))
             set.add(exifFov)
             set.add((exifFov * 0.88).coerceIn(21.0, 120.0))
-            set.add((exifFov * 1.14).coerceIn(21.0, 120.0))
         }
-        set.addAll(listOf(63.0, 50.0, 76.0, 38.0, 26.0, 92.0))
-        return set.toList()
+        // Full descending sweep across ultra-wide -> main -> standard
+        set.addAll(listOf(108.0, 94.0, 80.0, 68.0, 56.0, 45.0, 35.0, 26.0))
+        return set.sortedDescending()
     }
 
     private fun buildTeleTrialFovs(
@@ -1095,22 +1131,123 @@ object StarPlateSolver {
         exifFov: Double?,
         isExplicitUserFov: Boolean
     ): List<Double> {
-        val set = LinkedHashSet<Double>()
         if (isExplicitUserFov) {
-            val hi = min(26.0, fovOption.maxFovDeg)
-            val lo = max(0.2, fovOption.minFovDeg)
-            if (lo <= hi) {
-                set.add((lo + hi) * 0.5)
-                set.add(lo * 0.72 + hi * 0.28)
-                set.add(lo * 0.28 + hi * 0.72)
-            }
-            return set.toList()
+            val hi = min(26.5, fovOption.maxFovDeg)
+            val lo = max(6.0, fovOption.minFovDeg)
+            if (lo > hi) return emptyList()
+            val steps = if (hi - lo >= 12.0) 5 else 3
+            return sampleDescendingFovs(lo, hi, steps)
         }
-        if (exifFov != null && exifFov in 4.5..26.0) {
+        val set = LinkedHashSet<Double>()
+        if (exifFov != null && exifFov in 6.0..26.5) {
             set.add(exifFov)
         }
-        set.addAll(listOf(16.5, 11.0, 22.0, 7.5))
-        return set.toList()
+        // Full descending sweep across telephoto band
+        set.addAll(listOf(22.0, 16.5, 12.0, 8.5))
+        return set.sortedDescending()
+    }
+
+    private fun searchQuadTableAllTrials(
+        buckets: Array<MutableList<CatalogQuad>?>,
+        indexCatalog: List<StarEntry>,
+        seeds: List<DetectedStarBlob>,
+        allBlobs: List<DetectedStarBlob>,
+        imageWidth: Int,
+        imageHeight: Int,
+        trialFovs: List<Double>,
+        minFovBound: Double,
+        maxFovBound: Double,
+        minQuadAng: Float,
+        maxQuadAng: Float,
+        scaleRelTol: Float
+    ): List<CameraSolution> {
+        val centerX = imageWidth * 0.5
+        val centerY = imageHeight * 0.5
+        val topN = seeds.size
+        val results = ArrayList<CameraSolution>(trialFovs.size)
+
+        // Traverse EVERY trial FOV in the band without breaking early across FOVs!
+        for (fovDeg in trialFovs) {
+            var bestForFov: CameraSolution? = null
+            val focalPx = (imageWidth * 0.5) / tan(Math.toRadians(fovDeg.coerceAtLeast(0.05) * 0.5))
+
+            for (mirrored in listOf(false, true)) {
+                if (mirrored && bestForFov != null && bestForFov.logOdds >= 22.0) break
+
+                val camVecs = Array(topN) { i ->
+                    pixelToCamVec(seeds[i].x, seeds[i].y, centerX, centerY, focalPx, 0.0, mirrored)
+                }
+
+                for (i0 in 0 until topN - 3) {
+                    for (i1 in i0 + 1 until topN - 2) {
+                        for (i2 in i1 + 1 until topN - 1) {
+                            for (i3 in i2 + 1 until topN) {
+                                val pq = computeCanonicalQuad(camVecs, i0, i1, i2, i3, minQuadAng, maxQuadAng) ?: continue
+
+                                val tolHash = 0.038f
+                                val b0Min = hashBin(pq.xC - tolHash, -0.05f, 1.05f)
+                                val b0Max = hashBin(pq.xC + tolHash, -0.05f, 1.05f)
+                                val b1Min = hashBin(pq.yC - tolHash, -0.56f, 0.56f)
+                                val b1Max = hashBin(pq.yC + tolHash, -0.56f, 0.56f)
+                                val b2Min = hashBin(pq.xD - tolHash, -0.05f, 1.05f)
+                                val b2Max = hashBin(pq.xD + tolHash, -0.05f, 1.05f)
+                                val b3Min = hashBin(pq.yD - tolHash, -0.56f, 0.56f)
+                                val b3Max = hashBin(pq.yD + tolHash, -0.56f, 0.56f)
+
+                                for (b0 in b0Min..b0Max) {
+                                    for (b1 in b1Min..b1Max) {
+                                        for (b2 in b2Min..b2Max) {
+                                            for (b3 in b3Min..b3Max) {
+                                                val list = buckets[bucketKey(b0, b1, b2, b3)] ?: continue
+                                                for (cq in list) {
+                                                    val maxAngDiff = max(2.2f, cq.angleABDeg * scaleRelTol)
+                                                    if (abs(cq.angleABDeg - pq.angleABDeg) > maxAngDiff) continue
+                                                    val dxC = cq.xC - pq.xC
+                                                    val dyC = cq.yC - pq.yC
+                                                    val dxD = cq.xD - pq.xD
+                                                    val dyD = cq.yD - pq.yD
+                                                    if (dxC * dxC + dyC * dyC + dxD * dxD + dyD * dyD > 0.0016f) continue
+
+                                                    val sol = verifyAndRefineBayesian(
+                                                        seedBlobs = arrayOf(seeds[pq.posA], seeds[pq.posB], seeds[pq.posC], seeds[pq.posD]),
+                                                        catStars = arrayOf(
+                                                            indexCatalog[cq.idxA],
+                                                            indexCatalog[cq.idxB],
+                                                            indexCatalog[cq.idxC],
+                                                            indexCatalog[cq.idxD]
+                                                        ),
+                                                        allBlobs = allBlobs,
+                                                        imageWidth = imageWidth,
+                                                        imageHeight = imageHeight,
+                                                        initialFocalPx = focalPx,
+                                                        minFovBound = minFovBound,
+                                                        maxFovBound = maxFovBound,
+                                                        mirroredX = mirrored
+                                                    ) ?: continue
+
+                                                    if (bestForFov == null || scoreSolutionProbability(sol) > scoreSolutionProbability(bestForFov)) {
+                                                        bestForFov = sol
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if (bestForFov != null && bestForFov.logOdds >= 58.0 && bestForFov.independentInliers >= 11) break
+                            }
+                            if (bestForFov != null && bestForFov.logOdds >= 58.0 && bestForFov.independentInliers >= 11) break
+                        }
+                        if (bestForFov != null && bestForFov.logOdds >= 58.0 && bestForFov.independentInliers >= 11) break
+                    }
+                    if (bestForFov != null && bestForFov.logOdds >= 58.0 && bestForFov.independentInliers >= 11) break
+                }
+            }
+
+            if (bestForFov != null) {
+                results.add(bestForFov)
+            }
+        }
+        return results
     }
 
     private fun searchQuadTable(

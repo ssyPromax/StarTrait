@@ -292,7 +292,7 @@ fun PhotoRecognitionScreen(
 
                     val isCustom = selectedFovPresetId == "custom"
 
-                    // Row 1: 自动盲解 | 自定义视场 | 手机主摄
+                    // Row 1 (视场由大到小): 自动盲解 | 超广角 | 手机主摄
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -305,16 +305,11 @@ fun PhotoRecognitionScreen(
                             onClick = { selectPreset(FovRangeOption.AUTO) }
                         )
                         FovGridButton(
-                            label = if (isCustom) "自定义 ${FovRangeOption.formatFovDeg(customFovDeg)}" else "自定义视场",
-                            active = isCustom,
+                            label = FovRangeOption.ULTRA_WIDE.label,
+                            active = selectedFovPresetId == FovRangeOption.ULTRA_WIDE.id,
                             accent = goldColor,
                             modifier = Modifier.weight(1f),
-                            onClick = {
-                                selectedFovPresetId = "custom"
-                                if (currentBitmap != null && !isAnalyzing) {
-                                    reSolveCurrentPhoto(FovRangeOption.custom(customFovDeg))
-                                }
-                            }
+                            onClick = { selectPreset(FovRangeOption.ULTRA_WIDE) }
                         )
                         FovGridButton(
                             label = FovRangeOption.PHONE_MAIN.label,
@@ -325,18 +320,11 @@ fun PhotoRecognitionScreen(
                         )
                     }
 
-                    // Row 2: 超广角 | 标准/人像 | 长焦深空
+                    // Row 2 (视场由大到小): 标准/人像 | 长焦深空 | 自定义视场
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        FovGridButton(
-                            label = FovRangeOption.ULTRA_WIDE.label,
-                            active = selectedFovPresetId == FovRangeOption.ULTRA_WIDE.id,
-                            accent = goldColor,
-                            modifier = Modifier.weight(1f),
-                            onClick = { selectPreset(FovRangeOption.ULTRA_WIDE) }
-                        )
                         FovGridButton(
                             label = FovRangeOption.STANDARD.label,
                             active = selectedFovPresetId == FovRangeOption.STANDARD.id,
@@ -350,6 +338,18 @@ fun PhotoRecognitionScreen(
                             accent = goldColor,
                             modifier = Modifier.weight(1f),
                             onClick = { selectPreset(FovRangeOption.TELEPHOTO) }
+                        )
+                        FovGridButton(
+                            label = if (isCustom) "自定义 ${FovRangeOption.formatFovDeg(customFovDeg)}" else "自定义视场",
+                            active = isCustom,
+                            accent = goldColor,
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                selectedFovPresetId = "custom"
+                                if (currentBitmap != null && !isAnalyzing) {
+                                    reSolveCurrentPhoto(FovRangeOption.custom(customFovDeg))
+                                }
+                            }
                         )
                     }
 
@@ -450,7 +450,7 @@ fun PhotoRecognitionScreen(
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         CircularProgressIndicator(color = accentColor, modifier = Modifier.size(22.dp), strokeWidth = 2.5.dp)
-                        Text("正在识别星点与匹配星图...", color = Color.White, fontWeight = FontWeight.Medium, fontSize = 13.sp)
+                        Text("正在遍历视场并评估最可能星图...", color = Color.White, fontWeight = FontWeight.Medium, fontSize = 13.sp)
                     }
                 }
             }
