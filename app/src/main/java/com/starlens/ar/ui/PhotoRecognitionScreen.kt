@@ -5,6 +5,7 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.net.Uri
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -86,6 +87,7 @@ fun PhotoRecognitionScreen(
     var showFieldDots by remember { mutableStateOf(false) }
 
     var highlightedStarId by remember { mutableStateOf<String?>(null) }
+    var isSavingImage by remember { mutableStateOf(false) }
     var selectedConstellationFilter by remember { mutableStateOf<String?>(null) } // null = All constellations
 
     val accentColor = if (nightRedMode) Color(0xFFFF5252) else Color(0xFF64D2FF)
@@ -487,6 +489,37 @@ fun PhotoRecognitionScreen(
                     onToggleLabels = { showStarLabels = !showStarLabels },
                     onToggleAllRings = { showAllStarRings = !showAllStarRings },
                     onToggleFieldDots = { showFieldDots = !showFieldDots },
+                    isSavingImage = isSavingImage,
+                    onSaveAnnotatedImage = {
+                        if (!isSavingImage) {
+                            scope.launch {
+                                isSavingImage = true
+                                val opts = ExportOverlayOptions(
+                                    showConstellationLines = showConstellationLines,
+                                    showStarLabels = showStarLabels,
+                                    showAllStarRings = showAllStarRings,
+                                    showFieldDots = showFieldDots,
+                                    highlightedStarId = highlightedStarId,
+                                    highlightedConstellationId = selectedConstellationFilter,
+                                    accentColorArgb = accentColor.toArgb(),
+                                    goldColorArgb = goldColor.toArgb()
+                                )
+                                runCatching {
+                                    AnnotatedStarImageExporter.saveAnnotatedImageToGallery(context, bmp, res, opts)
+                                }.onSuccess { saved ->
+                                    val msg = if (res.isSolved && showStarLabels) {
+                                        "已保存至相册 (${saved.displayPath})，共标注 ${saved.labeledStarCount} 颗恒星"
+                                    } else {
+                                        "已保存至相册：${saved.displayPath}"
+                                    }
+                                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                }.onFailure { e ->
+                                    Toast.makeText(context, "保存图片失败：${e.localizedMessage ?: "未知错误"}", Toast.LENGTH_LONG).show()
+                                }
+                                isSavingImage = false
+                            }
+                        }
+                    },
                     onSelectStar = { starId ->
                         highlightedStarId = if (highlightedStarId == starId) null else starId
                     }
@@ -781,6 +814,8 @@ private fun ZoomableAnnotatedStarPhotoCard(
     onToggleLabels: () -> Unit,
     onToggleAllRings: () -> Unit,
     onToggleFieldDots: () -> Unit,
+    isSavingImage: Boolean,
+    onSaveAnnotatedImage: () -> Unit,
     onSelectStar: (String) -> Unit
 ) {
     val imageBitmap = remember(bitmap) { bitmap.asImageBitmap() }
@@ -816,26 +851,58 @@ private fun ZoomableAnnotatedStarPhotoCard(
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            // Top Overlay Filter Pills + Zoom Reset
-            LazyRow(
+            // Top Overlay Filter Pills + Fixed Download/Save Button
+            Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                item { FilterPill("星座连线", showConstellationLines, accentColor, onToggleLines) }
-                item { FilterPill("智能星名标注", showStarLabels, accentColor, onToggleLabels) }
-                item { FilterPill("全部星圈(${result.identifiedStars.size})", showAllStarRings, accentColor, onToggleAllRings) }
-                item { FilterPill("微弱暗星", showFieldDots, accentColor, onToggleFieldDots) }
-                if (zoomScale > 1.05f) {
-                    item {
-                        FilterPill(
-                            label = "复位 ${"%.1fx".format(zoomScale)}",
-                            active = true,
-                            accent = goldColor,
-                            onClick = {
-                                zoomScale = 1f
-                                panOffset = Offset.Zero
-                            }
+                LazyRow(
+                    modifier = Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    item { FilterPill("星座连线", showConstellationLines, accentColor, onToggleLines) }
+                    item { FilterPill("星名标注", showStarLabels, accentColor, onToggleLabels) }
+                    item { FilterPill("全部星圈(${result.identifiedStars.size})", showAllStarRings, accentColor, onToggleAllRings) }
+                    item { FilterPill("微弱暗星", showFieldDots, accentColor, onToggleFieldDots) }
+                    if (zoomScale > 1.05f) {
+                        item {
+                            FilterPill(
+                                label = "复位 ${"%.1fx".format(zoomScale)}",
+                                active = true,
+                                accent = goldColor,
+                                onClick = {
+                                    zoomScale = 1f
+                                    panOffset = Offset.Zero
+                                }
+                            )
+                        }
+                    }
+                }
+
+                Surface(
+                    color = goldColor.copy(alpha = if (isSavingImage) 0.12f else 0.22f),
+                    shape = CircleShape,
+                    border = BorderStroke(1.dp, goldColor.copy(alpha = 0.85f)),
+                    modifier = Modifier.clickable(enabled = !isSavingImage, onClick = onSaveAnnotatedImage)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Download,
+                            contentDescription = "保存图片",
+                            tint = goldColor,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = if (isSavingImage) "保存中" else "保存",
+                            fontSize = 11.sp,
+                            color = goldColor,
+                            fontWeight = FontWeight.Bold
                         )
                     }
                 }
