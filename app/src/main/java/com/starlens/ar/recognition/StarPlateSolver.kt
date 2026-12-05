@@ -967,6 +967,11 @@ object StarPlateSolver {
             )
         }
 
+        fun has99Lock(): Boolean {
+            return candidates.any { it.independentInliers >= minIndep && computeConfidencePercent(it.logOdds) >= 99 }
+        }
+        var earlyStoppedAt99 = false
+
         // ==================== STAGE A: Pure Bright-Star Wide/Standard Quad Index (FOV >= 22°, descending) ====================
         if (willWide) {
             val wideTrials = buildWideTrialFovs(fovOption, exifHorizontalFovDeg, isExplicitUserFov)
@@ -1004,11 +1009,16 @@ object StarPlateSolver {
             )
             candidates.addAll(wideCandidates)
             completedRanges.add("广角 $wideTag")
-            emitProgress(wideEnd, "已完成广角视场 $wideTag", estTeleSec + estDeepSec, force = true)
+            if (has99Lock()) {
+                earlyStoppedAt99 = true
+                emitProgress(0.95f, "已命中 99% 高置信度，提前结束遍历", 0.2, force = true)
+            } else {
+                emitProgress(wideEnd, "已完成广角视场 $wideTag", estTeleSec + estDeepSec, force = true)
+            }
         }
 
         // ==================== STAGE B: Narrow Telephoto Index (6°..27°, descending) ====================
-        if (willTele) {
+        if (willTele && !earlyStoppedAt99) {
             val teleTrials = buildTeleTrialFovs(fovOption, exifHorizontalFovDeg, isExplicitUserFov)
             if (teleTrials.isNotEmpty()) {
                 traversedFovCount += teleTrials.size
@@ -1045,12 +1055,17 @@ object StarPlateSolver {
                 )
                 candidates.addAll(teleCandidates)
                 completedRanges.add("中长焦 $teleTag")
-                emitProgress(teleEnd, "已完成中长焦视场 $teleTag", estDeepSec, force = true)
+                if (has99Lock()) {
+                    earlyStoppedAt99 = true
+                    emitProgress(0.95f, "已命中 99% 高置信度，提前结束遍历", 0.2, force = true)
+                } else {
+                    emitProgress(teleEnd, "已完成中长焦视场 $teleTag", estDeepSec, force = true)
+                }
             }
         }
 
         // ==================== STAGE B2: Deep Narrow-Field Tycho-2 Index (0°..9.5°, descending) ====================
-        if (willDeep) {
+        if (willDeep && !earlyStoppedAt99) {
             val deepTag = if (!isExplicitUserFov) {
                 "0°~6°"
             } else {
@@ -1102,15 +1117,22 @@ object StarPlateSolver {
                 )
                 if (deepSol != null) {
                     candidates.add(deepSol)
+                    if (has99Lock()) {
+                        earlyStoppedAt99 = true
+                        emitProgress(0.95f, "已命中 99% 高置信度，提前结束遍历", 0.2, force = true)
+                        break
+                    }
                 }
             }
             completedRanges.add("深空 $deepTag")
-            emitProgress(deepEnd, "已完成深空视场 $deepTag", 0.3, force = true)
+            if (!earlyStoppedAt99) {
+                emitProgress(deepEnd, "已完成深空视场 $deepTag", 0.3, force = true)
+            }
         }
 
         // ==================== STAGE C: 3-Star Spherical Triangle Fallback (> 22°, descending) ====================
         val prelimBest = evaluateMostProbableSolution(candidates, minIndep)
-        if ((prelimBest == null || prelimBest.logOdds < 18.0) && maxAllowedFov >= 22.0) {
+        if (!earlyStoppedAt99 && (prelimBest == null || prelimBest.logOdds < 18.0) && maxAllowedFov >= 22.0) {
             val centerX = imageWidth * 0.5
             val centerY = imageHeight * 0.5
             val triTop = min(9, seeds.size)
@@ -1180,10 +1202,10 @@ object StarPlateSolver {
             maxDim = max(imageWidth, imageHeight).toDouble()
         )
         emitProgress(1.0f, "识别完成", 0.0, force = true)
-        val evalPrefix = if (!isExplicitUserFov) {
-            "盲测已由大到小遍历全视场（$traversedFovCount 档，评估 ${validCandidates.size} 个候选后择优，最可能视场 ${"%.1f°".format(result.horizontalFovDeg)}）· "
-        } else {
-            "已遍历【${fovOption.label}】全部 $traversedFovCount 档视场取值 · "
+        val evalPrefix = when {
+            earlyStoppedAt99 -> "已命中 99% 高置信度，提前结束遍历（视场 ${"%.1f°".format(result.horizontalFovDeg)}）· "
+            !isExplicitUserFov -> "盲测已由大到小遍历全视场（$traversedFovCount 档，评估 ${validCandidates.size} 个候选后择优，最可能视场 ${"%.1f°".format(result.horizontalFovDeg)}）· "
+            else -> "已遍历【${fovOption.label}】全部 $traversedFovCount 档视场取值 · "
         }
         return result.copy(statusMessage = evalPrefix + result.statusMessage)
     }
@@ -1351,18 +1373,21 @@ object StarPlateSolver {
                                         }
                                     }
                                 }
-                                if (bestForFov != null && bestForFov.logOdds >= 58.0 && bestForFov.independentInliers >= 11) break
+                                if (bestForFov != null && computeConfidencePercent(bestForFov.logOdds) >= 99 && bestForFov.independentInliers >= 2) break
                             }
-                            if (bestForFov != null && bestForFov.logOdds >= 58.0 && bestForFov.independentInliers >= 11) break
+                            if (bestForFov != null && computeConfidencePercent(bestForFov.logOdds) >= 99 && bestForFov.independentInliers >= 2) break
                         }
-                        if (bestForFov != null && bestForFov.logOdds >= 58.0 && bestForFov.independentInliers >= 11) break
+                        if (bestForFov != null && computeConfidencePercent(bestForFov.logOdds) >= 99 && bestForFov.independentInliers >= 2) break
                     }
-                    if (bestForFov != null && bestForFov.logOdds >= 58.0 && bestForFov.independentInliers >= 11) break
+                    if (bestForFov != null && computeConfidencePercent(bestForFov.logOdds) >= 99 && bestForFov.independentInliers >= 2) break
                 }
             }
 
             if (bestForFov != null) {
                 results.add(bestForFov)
+                if (computeConfidencePercent(bestForFov.logOdds) >= 99 && bestForFov.independentInliers >= 2) {
+                    return results
+                }
             }
         }
         return results
@@ -1486,7 +1511,7 @@ object StarPlateSolver {
 
         val totalQuadsOnePass = (topN.toLong() * (topN - 1) * (topN - 2) * (topN - 3) / 24L).coerceAtLeast(1L)
         for ((mIdx, mirrored) in listOf(false, true).withIndex()) {
-            if (mirrored && best != null && best.logOdds >= 35.0 && best.independentInliers >= 12) break
+            if (mirrored && best != null && computeConfidencePercent(best.logOdds) >= 99 && best.independentInliers >= 2) break
 
             val camVecs = Array(topN) { i ->
                 pixelToCamVec(seeds[i].x, seeds[i].y, centerX, centerY, focalPx, 0.0, mirrored)
@@ -1559,13 +1584,13 @@ object StarPlateSolver {
                                     }
                                 }
                             }
-                            if (best != null && best.logOdds >= 48.0 && best.independentInliers >= 12) break
+                            if (best != null && computeConfidencePercent(best.logOdds) >= 99 && best.independentInliers >= 2) break
                         }
-                        if (best != null && best.logOdds >= 48.0 && best.independentInliers >= 12) break
+                        if (best != null && computeConfidencePercent(best.logOdds) >= 99 && best.independentInliers >= 2) break
                     }
-                    if (best != null && best.logOdds >= 48.0 && best.independentInliers >= 12) break
+                    if (best != null && computeConfidencePercent(best.logOdds) >= 99 && best.independentInliers >= 2) break
                 }
-                if (best != null && best.logOdds >= 48.0 && best.independentInliers >= 12) break
+                if (best != null && computeConfidencePercent(best.logOdds) >= 99 && best.independentInliers >= 2) break
             }
         }
         return best
