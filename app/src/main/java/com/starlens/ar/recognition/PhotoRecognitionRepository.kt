@@ -26,36 +26,42 @@ object PhotoRecognitionRepository {
     suspend fun analyzeUri(
         context: Context,
         uri: Uri,
-        fovOption: FovRangeOption = FovRangeOption.AUTO
+        fovOption: FovRangeOption = FovRangeOption.AUTO,
+        onProgress: ((SolveProgress) -> Unit)? = null
     ): LoadedPhotoAnalysis = withContext(Dispatchers.Default) {
+        onProgress?.invoke(SolveProgress(0.01f, "正在读取图片与 EXIF 信息...", emptyList(), 5.0))
         val (exifRotationDeg, exifFovDeg) = readExifMetadata(context, uri)
         val bitmap = decodeScaledBitmap(context, uri, maxSidePx = 1440, rotationDeg = exifRotationDeg)
             ?: throw IllegalArgumentException("无法读取所选图片文件")
-        val result = analyzeBitmapInternal(bitmap, exifFovDeg, fovOption)
+        val result = analyzeBitmapInternal(bitmap, exifFovDeg, fovOption, onProgress)
         LoadedPhotoAnalysis(displayBitmap = bitmap, exifHorizontalFovDeg = exifFovDeg, result = result)
     }
 
     suspend fun analyzeSamplePreset(
         preset: SampleStarPhotoGenerator.SamplePreset,
-        fovOption: FovRangeOption = FovRangeOption.AUTO
+        fovOption: FovRangeOption = FovRangeOption.AUTO,
+        onProgress: ((SolveProgress) -> Unit)? = null
     ): LoadedPhotoAnalysis = withContext(Dispatchers.Default) {
+        onProgress?.invoke(SolveProgress(0.01f, "正在生成星野样张...", emptyList(), 4.0))
         val bitmap = SampleStarPhotoGenerator.renderSampleBitmap(preset, width = 1024, height = 1280)
-        val result = analyzeBitmapInternal(bitmap, exifHorizontalFovDeg = null, fovOption = fovOption)
+        val result = analyzeBitmapInternal(bitmap, exifHorizontalFovDeg = null, fovOption = fovOption, onProgress = onProgress)
         LoadedPhotoAnalysis(displayBitmap = bitmap, exifHorizontalFovDeg = null, result = result)
     }
 
     suspend fun analyzeBitmap(
         bitmap: Bitmap,
         exifHorizontalFovDeg: Double? = null,
-        fovOption: FovRangeOption = FovRangeOption.AUTO
+        fovOption: FovRangeOption = FovRangeOption.AUTO,
+        onProgress: ((SolveProgress) -> Unit)? = null
     ): PhotoSolveResult = withContext(Dispatchers.Default) {
-        analyzeBitmapInternal(bitmap, exifHorizontalFovDeg, fovOption)
+        analyzeBitmapInternal(bitmap, exifHorizontalFovDeg, fovOption, onProgress)
     }
 
     private fun analyzeBitmapInternal(
         bitmap: Bitmap,
         exifHorizontalFovDeg: Double?,
-        fovOption: FovRangeOption
+        fovOption: FovRangeOption,
+        onProgress: ((SolveProgress) -> Unit)? = null
     ): PhotoSolveResult {
         val maxSide = max(bitmap.width, bitmap.height)
         val workBmp = if (maxSide > 1280) {
@@ -77,7 +83,8 @@ object PhotoRecognitionRepository {
             width = w,
             height = h,
             exifHorizontalFovDeg = exifHorizontalFovDeg,
-            fovOption = fovOption
+            fovOption = fovOption,
+            onProgress = onProgress
         )
     }
 

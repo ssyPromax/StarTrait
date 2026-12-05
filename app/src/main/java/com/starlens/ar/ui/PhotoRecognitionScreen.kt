@@ -67,6 +67,7 @@ fun PhotoRecognitionScreen(
     var currentExifFov by remember { mutableStateOf<Double?>(null) }
     var solveResult by remember { mutableStateOf<PhotoSolveResult?>(null) }
     var isAnalyzing by remember { mutableStateOf(false) }
+    var solveProgress by remember { mutableStateOf<SolveProgress?>(null) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
     var selectedFovPresetId by remember { mutableStateOf(FovRangeOption.AUTO.id) }
@@ -98,28 +99,31 @@ fun PhotoRecognitionScreen(
         val bmp = currentBitmap ?: return
         scope.launch {
             isAnalyzing = true
+            solveProgress = SolveProgress(0.02f, "正在准备识别...", emptyList(), 5.0)
             errorMessage = null
             highlightedStarId = null
             selectedConstellationFilter = null
             runCatching {
-                PhotoRecognitionRepository.analyzeBitmap(bmp, currentExifFov, option)
+                PhotoRecognitionRepository.analyzeBitmap(bmp, currentExifFov, option) { solveProgress = it }
             }.onSuccess { r ->
                 solveResult = r
             }.onFailure { e ->
                 errorMessage = e.message ?: "重新解算失败"
             }
             isAnalyzing = false
+            solveProgress = null
         }
     }
 
     fun analyzeGalleryUri(uri: Uri) {
         scope.launch {
             isAnalyzing = true
+            solveProgress = SolveProgress(0.02f, "正在准备识别...", emptyList(), 5.0)
             errorMessage = null
             highlightedStarId = null
             selectedConstellationFilter = null
             runCatching {
-                PhotoRecognitionRepository.analyzeUri(context, uri, activeFovOption)
+                PhotoRecognitionRepository.analyzeUri(context, uri, activeFovOption) { solveProgress = it }
             }.onSuccess { loaded ->
                 currentBitmap = loaded.displayBitmap
                 currentExifFov = loaded.exifHorizontalFovDeg
@@ -128,12 +132,14 @@ fun PhotoRecognitionScreen(
                 errorMessage = e.message ?: "读取或解析星空图片失败"
             }
             isAnalyzing = false
+            solveProgress = null
         }
     }
 
     fun analyzePreset(preset: SampleStarPhotoGenerator.SamplePreset) {
         scope.launch {
             isAnalyzing = true
+            solveProgress = SolveProgress(0.02f, "正在准备识别...", emptyList(), 5.0)
             errorMessage = null
             highlightedStarId = null
             selectedConstellationFilter = null
@@ -147,7 +153,7 @@ fun PhotoRecognitionScreen(
                 FovRangeOption.AUTO
             }
             runCatching {
-                PhotoRecognitionRepository.analyzeSamplePreset(preset, opt)
+                PhotoRecognitionRepository.analyzeSamplePreset(preset, opt) { solveProgress = it }
             }.onSuccess { loaded ->
                 currentBitmap = loaded.displayBitmap
                 currentExifFov = null
@@ -156,20 +162,23 @@ fun PhotoRecognitionScreen(
                 errorMessage = e.message ?: "样张识别失败"
             }
             isAnalyzing = false
+            solveProgress = null
         }
     }
 
     LaunchedEffect(incomingCapturedBitmap) {
         if (incomingCapturedBitmap != null) {
             isAnalyzing = true
+            solveProgress = SolveProgress(0.02f, "正在准备识别...", emptyList(), 5.0)
             errorMessage = null
             highlightedStarId = null
             selectedConstellationFilter = null
             currentBitmap = incomingCapturedBitmap
             currentExifFov = null
-            val res = PhotoRecognitionRepository.analyzeBitmap(incomingCapturedBitmap, null, activeFovOption)
+            val res = PhotoRecognitionRepository.analyzeBitmap(incomingCapturedBitmap, null, activeFovOption) { solveProgress = it }
             solveResult = res
             isAnalyzing = false
+            solveProgress = null
             onConsumedIncomingBitmap()
         }
     }
@@ -435,22 +444,67 @@ fun PhotoRecognitionScreen(
             }
         }
 
-        // ==================== 3. Loading / Error State ====================
+        // ==================== 3. Loading Progress Bar + Traversed FOV & ETA ====================
         if (isAnalyzing) {
             item {
+                val prog = solveProgress ?: SolveProgress(0.05f, "正在遍历视场并评估最可能星图...", emptyList(), 5.0)
+                val pct = (prog.fraction * 100f).toInt().coerceIn(0, 100)
+                val etaText = when {
+                    prog.estimatedRemainingSec < 0.8 -> "即将完成"
+                    prog.estimatedRemainingSec < 10.0 -> "约 ${"%.1f".format(prog.estimatedRemainingSec)} 秒"
+                    else -> "约 ${prog.estimatedRemainingSec.toInt()} 秒"
+                }
+
                 Surface(
                     color = surfaceBg,
                     shape = RoundedCornerShape(14.dp),
-                    border = BorderStroke(1.dp, accentColor.copy(alpha = 0.3f)),
+                    border = BorderStroke(1.dp, accentColor.copy(alpha = 0.35f)),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Row(
-                        modifier = Modifier.padding(16.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    Column(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        CircularProgressIndicator(color = accentColor, modifier = Modifier.size(22.dp), strokeWidth = 2.5.dp)
-                        Text("正在遍历视场并评估最可能星图...", color = Color.White, fontWeight = FontWeight.Medium, fontSize = 13.sp)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = prog.currentStageLabel,
+                                color = Color.White,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = "$pct% · 预计 $etaText",
+                                color = goldColor,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp
+                            )
+                        }
+
+                        LinearProgressIndicator(
+                            progress = { prog.fraction.coerceIn(0f, 1f) },
+                            color = accentColor,
+                            trackColor = Color.White.copy(alpha = 0.14f),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(CircleShape)
+                        )
+
+                        if (prog.completedRanges.isNotEmpty()) {
+                            Text(
+                                text = "已遍历：${prog.completedRanges.joinToString(" ✓  ·  ")} ✓",
+                                color = accentColor.copy(alpha = 0.88f),
+                                fontSize = 11.sp
+                            )
+                        }
                     }
                 }
             }

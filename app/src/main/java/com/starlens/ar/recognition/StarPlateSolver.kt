@@ -111,6 +111,13 @@ data class PhotoConstellationOverlay(
     val matchedStarCount: Int
 )
 
+data class SolveProgress(
+    val fraction: Float,
+    val currentStageLabel: String,
+    val completedRanges: List<String>,
+    val estimatedRemainingSec: Double
+)
+
 data class PhotoSolveResult(
     val isSolved: Boolean,
     val confidencePercent: Int,
@@ -230,7 +237,11 @@ object StarPlateSolver {
 
     private val wideQuadBuckets: Array<MutableList<CatalogQuad>?> by lazy { buildWideQuadIndex() }
     private val teleQuadBuckets: Array<MutableList<CatalogQuad>?> by lazy { buildTeleQuadIndex() }
-    private val deepNarrowIndex: DeepNarrowQuadIndex by lazy { buildDeepNarrowQuadIndex() }
+    @Volatile
+    private var deepNarrowReady: Boolean = false
+    private val deepNarrowIndex: DeepNarrowQuadIndex by lazy {
+        buildDeepNarrowQuadIndex().also { deepNarrowReady = true }
+    }
     private val catalogTriangles: List<CatalogTriangle> by lazy { buildTriangleIndex() }
 
     /**
@@ -874,14 +885,17 @@ object StarPlateSolver {
         width: Int,
         height: Int,
         exifHorizontalFovDeg: Double? = null,
-        fovOption: FovRangeOption = FovRangeOption.AUTO
+        fovOption: FovRangeOption = FovRangeOption.AUTO,
+        onProgress: ((SolveProgress) -> Unit)? = null
     ): PhotoSolveResult {
+        onProgress?.invoke(SolveProgress(0.02f, "正在提取画面星点...", emptyList(), 5.0))
         val sharpBlobs = StarImageDetector.detectStars(argbPixels, width, height, maxStars = 420, softFocusMode = false)
-        val pass1 = solveFromDetections(sharpBlobs, width, height, exifHorizontalFovDeg, fovOption)
+        val pass1 = solveFromDetections(sharpBlobs, width, height, exifHorizontalFovDeg, fovOption, onProgress)
         if (pass1.isSolved) return pass1
 
+        onProgress?.invoke(SolveProgress(0.06f, "常规未命中，启动低对比度二次恢复...", emptyList(), 6.0))
         val softBlobs = StarImageDetector.detectStars(argbPixels, width, height, maxStars = 360, softFocusMode = true)
-        val pass2 = solveFromDetections(softBlobs, width, height, exifHorizontalFovDeg, fovOption)
+        val pass2 = solveFromDetections(softBlobs, width, height, exifHorizontalFovDeg, fovOption, onProgress)
         if (pass2.isSolved) return pass2
 
         return if (softBlobs.size > sharpBlobs.size) pass2 else pass1
@@ -892,7 +906,8 @@ object StarPlateSolver {
         imageWidth: Int,
         imageHeight: Int,
         exifHorizontalFovDeg: Double? = null,
-        fovOption: FovRangeOption = FovRangeOption.AUTO
+        fovOption: FovRangeOption = FovRangeOption.AUTO,
+        onProgress: ((SolveProgress) -> Unit)? = null
     ): PhotoSolveResult {
         if (blobs.size < 3) {
             return failedResult(
@@ -912,10 +927,57 @@ object StarPlateSolver {
         val candidates = ArrayList<CameraSolution>(24)
         var traversedFovCount = 0
 
+        val completedRanges = ArrayList<String>(4)
+        var lastEmitMs = 0L
+
+        val willWide = maxAllowedFov >= 22.0 && seeds.size >= 4
+        val willTele = minAllowedFov <= 27.0 && maxAllowedFov > 6.0 && seeds.size >= 4
+        val willDeep = blobs.size >= 4 && (!isExplicitUserFov || minAllowedFov <= 9.5)
+
+        // Allocate realistic progress weights proportional to actual compute time
+        val wWide = if (willWide) 0.18f else 0f
+        val wTele = if (willTele) 0.18f else 0f
+        val wDeep = if (willDeep) 0.56f else 0f
+        val wTotal = (wWide + wTele + wDeep).coerceAtLeast(0.01f)
+        val fracBase = 0.05f
+        val fracSpan = 0.90f
+        val wideStart = fracBase
+        val wideEnd = wideStart + fracSpan * (wWide / wTotal)
+        val teleStart = wideEnd
+        val teleEnd = teleStart + fracSpan * (wTele / wTotal)
+        val deepStart = teleEnd
+        val deepEnd = deepStart + fracSpan * (wDeep / wTotal)
+
+        val estWideSec = if (willWide) 1.5 else 0.0
+        val estTeleSec = if (willTele) 1.8 else 0.0
+        val estDeepSec = if (willDeep) (if (deepNarrowReady) 6.5 else 9.0) else 0.0
+
+        fun emitProgress(frac: Float, label: String, etaSec: Double, force: Boolean = false) {
+            if (onProgress == null) return
+            val now = System.currentTimeMillis()
+            if (!force && now - lastEmitMs < 110L) return
+            lastEmitMs = now
+            onProgress(
+                SolveProgress(
+                    fraction = frac.coerceIn(0f, 1f),
+                    currentStageLabel = label,
+                    completedRanges = completedRanges.toList(),
+                    estimatedRemainingSec = etaSec.coerceAtLeast(0.0)
+                )
+            )
+        }
+
         // ==================== STAGE A: Pure Bright-Star Wide/Standard Quad Index (FOV >= 22°, descending) ====================
-        if (maxAllowedFov >= 22.0 && seeds.size >= 4) {
+        if (willWide) {
             val wideTrials = buildWideTrialFovs(fovOption, exifHorizontalFovDeg, isExplicitUserFov)
             traversedFovCount += wideTrials.size
+            val wideTag = if (isExplicitUserFov) {
+                "${FovRangeOption.formatFovDeg(max(22.0, minAllowedFov))}~${FovRangeOption.formatFovDeg(maxAllowedFov)}"
+            } else {
+                "22°~115°"
+            }
+            val tStart = System.currentTimeMillis()
+            emitProgress(wideStart, "正在遍历广角/标准视场 $wideTag", estWideSec + estTeleSec + estDeepSec, force = true)
             val wideCandidates = searchQuadTableAllTrials(
                 buckets = wideQuadBuckets,
                 indexCatalog = wideIndexStars,
@@ -928,17 +990,35 @@ object StarPlateSolver {
                 maxFovBound = min(130.0, maxAllowedFov * 1.15),
                 minQuadAng = 3.8f,
                 maxQuadAng = 62.0f,
-                scaleRelTol = if (isExplicitUserFov) 0.16f else 0.22f
+                scaleRelTol = if (isExplicitUserFov) 0.16f else 0.22f,
+                onTrialProgress = { idx, total, curFov ->
+                    val stFrac = idx.toFloat() / max(1, total).toFloat()
+                    val elapsed = (System.currentTimeMillis() - tStart) / 1000.0
+                    val remThis = if (stFrac > 0.08f) elapsed * (1.0 - stFrac) / stFrac else estWideSec * (1.0 - stFrac)
+                    emitProgress(
+                        wideStart + (wideEnd - wideStart) * stFrac,
+                        "正在遍历 $wideTag（当前 ${FovRangeOption.formatFovDeg(curFov)}）",
+                        remThis + estTeleSec + estDeepSec
+                    )
+                }
             )
             candidates.addAll(wideCandidates)
+            completedRanges.add("广角 $wideTag")
+            emitProgress(wideEnd, "已完成广角视场 $wideTag", estTeleSec + estDeepSec, force = true)
         }
 
         // ==================== STAGE B: Narrow Telephoto Index (6°..27°, descending) ====================
-        // Always traversed in AUTO blind mode AND whenever the selected FOV preset overlaps <= 27°
-        if (minAllowedFov <= 27.0 && maxAllowedFov > 6.0 && seeds.size >= 4) {
+        if (willTele) {
             val teleTrials = buildTeleTrialFovs(fovOption, exifHorizontalFovDeg, isExplicitUserFov)
             if (teleTrials.isNotEmpty()) {
                 traversedFovCount += teleTrials.size
+                val teleTag = if (isExplicitUserFov) {
+                    "${FovRangeOption.formatFovDeg(max(6.0, minAllowedFov))}~${FovRangeOption.formatFovDeg(min(27.0, maxAllowedFov))}"
+                } else {
+                    "6°~27°"
+                }
+                val tStart = System.currentTimeMillis()
+                emitProgress(teleStart, "正在遍历中长焦视场 $teleTag", estTeleSec + estDeepSec, force = true)
                 val teleCandidates = searchQuadTableAllTrials(
                     buckets = teleQuadBuckets,
                     indexCatalog = teleIndexStars,
@@ -951,15 +1031,35 @@ object StarPlateSolver {
                     maxFovBound = min(29.0, maxAllowedFov * 1.15),
                     minQuadAng = 1.2f,
                     maxQuadAng = 14.0f,
-                    scaleRelTol = if (isExplicitUserFov) 0.16f else 0.22f
+                    scaleRelTol = if (isExplicitUserFov) 0.16f else 0.22f,
+                    onTrialProgress = { idx, total, curFov ->
+                        val stFrac = idx.toFloat() / max(1, total).toFloat()
+                        val elapsed = (System.currentTimeMillis() - tStart) / 1000.0
+                        val remThis = if (stFrac > 0.08f) elapsed * (1.0 - stFrac) / stFrac else estTeleSec * (1.0 - stFrac)
+                        emitProgress(
+                            teleStart + (teleEnd - teleStart) * stFrac,
+                            "正在遍历 $teleTag（当前 ${FovRangeOption.formatFovDeg(curFov)}）",
+                            remThis + estDeepSec
+                        )
+                    }
                 )
                 candidates.addAll(teleCandidates)
+                completedRanges.add("中长焦 $teleTag")
+                emitProgress(teleEnd, "已完成中长焦视场 $teleTag", estDeepSec, force = true)
             }
         }
 
         // ==================== STAGE B2: Deep Narrow-Field Tycho-2 Index (0°..9.5°, descending) ====================
-        // Always traversed in AUTO blind mode AND whenever the selected FOV preset overlaps <= 9.5°
-        if (blobs.size >= 4 && (!isExplicitUserFov || minAllowedFov <= 9.5)) {
+        if (willDeep) {
+            val deepTag = if (!isExplicitUserFov) {
+                "0°~6°"
+            } else {
+                "${FovRangeOption.formatFovDeg(minAllowedFov)}~${FovRangeOption.formatFovDeg(min(9.5, maxAllowedFov))}"
+            }
+            if (!deepNarrowReady) {
+                emitProgress(deepStart, "正在加载 Tycho-2 深空窄视场索引 ($deepTag)...", estDeepSec, force = true)
+            }
+            val idx = deepNarrowIndex
             val deepSeeds = StarImageDetector.selectUniformizedSeeds(blobs, imageWidth, imageHeight, maxSeeds = 24)
             val deepTrials: List<Double>
             val deepMinBound: Double
@@ -977,21 +1077,35 @@ object StarPlateSolver {
             }
 
             traversedFovCount += deepTrials.size
-            for (trialFov in deepTrials) {
+            val tStart = System.currentTimeMillis()
+            val totalDeep = deepTrials.size
+            for ((ti, trialFov) in deepTrials.withIndex()) {
+                val tFrac0 = deepStart + (deepEnd - deepStart) * (ti.toFloat() / totalDeep)
+                val tFrac1 = deepStart + (deepEnd - deepStart) * ((ti + 1).toFloat() / totalDeep)
+                val label = "正在遍历深空 $deepTag（当前 ${FovRangeOption.formatFovDeg(trialFov)}）"
+                emitProgress(tFrac0, label, max(0.8, (totalDeep - ti) * 1.8), force = true)
                 val deepSol = searchDeepNarrowTable(
-                    index = deepNarrowIndex,
+                    index = idx,
                     seeds = deepSeeds,
                     allBlobs = blobs,
                     imageWidth = imageWidth,
                     imageHeight = imageHeight,
                     trialFovDeg = trialFov,
                     minFovBound = deepMinBound,
-                    maxFovBound = deepMaxBound
+                    maxFovBound = deepMaxBound,
+                    onStageProgress = { stFrac ->
+                        val overall = (ti + stFrac) / totalDeep.toFloat()
+                        val elapsed = (System.currentTimeMillis() - tStart) / 1000.0
+                        val rem = if (overall > 0.06f) elapsed * (1.0 - overall) / overall else (totalDeep - ti) * 1.8 * (1.0 - stFrac)
+                        emitProgress(tFrac0 + (tFrac1 - tFrac0) * stFrac, label, rem)
+                    }
                 )
                 if (deepSol != null) {
                     candidates.add(deepSol)
                 }
             }
+            completedRanges.add("深空 $deepTag")
+            emitProgress(deepEnd, "已完成深空视场 $deepTag", 0.3, force = true)
         }
 
         // ==================== STAGE C: 3-Star Spherical Triangle Fallback (> 22°, descending) ====================
@@ -1057,6 +1171,7 @@ object StarPlateSolver {
             )
         }
 
+        emitProgress(0.97f, "正在匹配全图 Tycho-2 亮暗恒星...", 0.2, force = true)
         val result = buildAdaptiveTycho2Result(
             solution = winner,
             blobs = blobs,
@@ -1064,6 +1179,7 @@ object StarPlateSolver {
             imageHeight = imageHeight,
             maxDim = max(imageWidth, imageHeight).toDouble()
         )
+        emitProgress(1.0f, "识别完成", 0.0, force = true)
         val evalPrefix = if (!isExplicitUserFov) {
             "盲测已由大到小遍历全视场（$traversedFovCount 档，评估 ${validCandidates.size} 个候选后择优，最可能视场 ${"%.1f°".format(result.horizontalFovDeg)}）· "
         } else {
@@ -1159,7 +1275,8 @@ object StarPlateSolver {
         maxFovBound: Double,
         minQuadAng: Float,
         maxQuadAng: Float,
-        scaleRelTol: Float
+        scaleRelTol: Float,
+        onTrialProgress: ((Int, Int, Double) -> Unit)? = null
     ): List<CameraSolution> {
         val centerX = imageWidth * 0.5
         val centerY = imageHeight * 0.5
@@ -1167,7 +1284,8 @@ object StarPlateSolver {
         val results = ArrayList<CameraSolution>(trialFovs.size)
 
         // Traverse EVERY trial FOV in the band without breaking early across FOVs!
-        for (fovDeg in trialFovs) {
+        for ((trialIdx, fovDeg) in trialFovs.withIndex()) {
+            onTrialProgress?.invoke(trialIdx, trialFovs.size, fovDeg)
             var bestForFov: CameraSolution? = null
             val focalPx = (imageWidth * 0.5) / tan(Math.toRadians(fovDeg.coerceAtLeast(0.05) * 0.5))
 
@@ -1355,7 +1473,8 @@ object StarPlateSolver {
         imageHeight: Int,
         trialFovDeg: Double,
         minFovBound: Double,
-        maxFovBound: Double
+        maxFovBound: Double,
+        onStageProgress: ((Float) -> Unit)? = null
     ): CameraSolution? {
         val centerX = imageWidth * 0.5
         val centerY = imageHeight * 0.5
@@ -1365,14 +1484,21 @@ object StarPlateSolver {
         var best: CameraSolution? = null
         val focalPx = (imageWidth * 0.5) / tan(Math.toRadians(trialFovDeg.coerceAtLeast(0.2) * 0.5))
 
-        for (mirrored in listOf(false, true)) {
+        val totalQuadsOnePass = (topN.toLong() * (topN - 1) * (topN - 2) * (topN - 3) / 24L).coerceAtLeast(1L)
+        for ((mIdx, mirrored) in listOf(false, true).withIndex()) {
             if (mirrored && best != null && best.logOdds >= 35.0 && best.independentInliers >= 12) break
 
             val camVecs = Array(topN) { i ->
                 pixelToCamVec(seeds[i].x, seeds[i].y, centerX, centerY, focalPx, 0.0, mirrored)
             }
 
+            var doneQuads = 0L
             for (i0 in 0 until topN - 3) {
+                val remN = (topN - 1 - i0).toLong()
+                val i0Quads = (remN * (remN - 1) * (remN - 2) / 6L).coerceAtLeast(1L)
+                val passFrac = doneQuads.toFloat() / totalQuadsOnePass.toFloat()
+                onStageProgress?.invoke(((mIdx + passFrac) * 0.5f).coerceIn(0f, 0.99f))
+                doneQuads += i0Quads
                 for (i1 in i0 + 1 until topN - 2) {
                     for (i2 in i1 + 1 until topN - 1) {
                         for (i3 in i2 + 1 until topN) {
