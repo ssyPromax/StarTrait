@@ -271,20 +271,20 @@ object AnnotatedStarImageExporter {
                 else -> 5.6f * unit
             }
 
-            val shouldDrawRing = options.showAllStarRings || item.star.magnitude <= 4.5f || isHighlighted
-            if (shouldDrawRing) {
-                val ringAlpha = when {
-                    isHighlighted -> 255
-                    !isConstMatch -> 64
-                    item.star.magnitude <= 4.5f -> 235
-                    item.star.magnitude <= 7.5f -> 195
-                    else -> 150
-                }
-                ringPaint.color = withAlpha(if (isHighlighted) gold else accent, ringAlpha)
-                ringPaint.strokeWidth = (if (isHighlighted) 3.2f else 1.8f) * unit
-                canvas.drawCircle(sx, sy, ringRadius, ringPaint)
-                occupiedRects.add(RectF(sx - ringRadius, sy - ringRadius, sx + ringRadius, sy + ringRadius))
+            val shouldIncludeStar = options.showAllStarRings || item.star.magnitude <= 4.5f || isHighlighted
+            if (!shouldIncludeStar) continue
+
+            val ringAlpha = when {
+                isHighlighted -> 255
+                !isConstMatch -> 64
+                item.star.magnitude <= 4.5f -> 235
+                item.star.magnitude <= 7.5f -> 195
+                else -> 150
             }
+            ringPaint.color = withAlpha(if (isHighlighted) gold else accent, ringAlpha)
+            ringPaint.strokeWidth = (if (isHighlighted) 3.2f else 1.8f) * unit
+            canvas.drawCircle(sx, sy, ringRadius, ringPaint)
+            occupiedRects.add(RectF(sx - ringRadius, sy - ringRadius, sx + ringRadius, sy + ringRadius))
 
             if (!options.showStarLabels || (!isConstMatch && !isHighlighted)) continue
 

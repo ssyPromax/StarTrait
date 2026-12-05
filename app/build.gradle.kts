@@ -12,8 +12,8 @@ android {
         applicationId = "com.startrait.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 13
-        versionName = "1.2.9"
+        versionCode = 14
+        versionName = "1.2.10"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
