@@ -32,11 +32,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
@@ -87,7 +90,9 @@ fun ArSkyScreen(
 
     var selectedStar by remember { mutableStateOf<ProjectedStar?>(null) }
     var selectedConstellation by remember { mutableStateOf<Constellation?>(null) }
+    var selectedSolarBody by remember { mutableStateOf<String?>(null) } // "MOON" or "SUN"
     var guideConstellation by remember { mutableStateOf<Constellation?>(null) }
+    var guideSolarBody by remember { mutableStateOf<String?>(null) } // "MOON" or "SUN" 
 
     var canvasSize by remember { mutableStateOf(IntSize(1080, 1920)) }
 
@@ -245,8 +250,31 @@ fun ArSkyScreen(
                 }
                 .pointerInput(skyScene) {
                     detectTapGestures { tapOffset ->
-                        // Check if user tapped near a projected star
                         val hitRadiusSq = 48.dp.toPx().let { it * it }
+                        // Check Moon and Sun first
+                        val pm = skyScene.projectedMoon
+                        if (pm != null) {
+                            val dx = pm.screenX - tapOffset.x
+                            val dy = pm.screenY - tapOffset.y
+                            if (dx * dx + dy * dy < hitRadiusSq * 1.4f) {
+                                selectedSolarBody = "MOON"
+                                selectedStar = null
+                                selectedConstellation = null
+                                return@detectTapGestures
+                            }
+                        }
+                        val psun = skyScene.projectedSun
+                        if (psun != null) {
+                            val dx = psun.screenX - tapOffset.x
+                            val dy = psun.screenY - tapOffset.y
+                            if (dx * dx + dy * dy < hitRadiusSq * 1.4f) {
+                                selectedSolarBody = "SUN"
+                                selectedStar = null
+                                selectedConstellation = null
+                                return@detectTapGestures
+                            }
+                        }
+                        // Check if user tapped near a projected star
                         var closest: ProjectedStar? = null
                         var minDistSq = hitRadiusSq
                         for (ps in skyScene.projectedStars) {
@@ -259,6 +287,7 @@ fun ArSkyScreen(
                             }
                         }
                         if (closest != null) {
+                            selectedSolarBody = null
                             selectedStar = closest
                             selectedConstellation = StarCatalog.constellationById[closest.star.constellationId]
                         } else {
@@ -274,6 +303,7 @@ fun ArSkyScreen(
                                     break
                                 }
                             }
+                            selectedSolarBody = null
                             selectedStar = null
                             selectedConstellation = hitConst
                         }
@@ -417,6 +447,130 @@ fun ArSkyScreen(
                 }
             }
 
+            // 2c-2. Draw Sun & Moon with accurate position and lunar phase
+            val pxPerDeg = size.width / horizontalFovDeg.coerceAtLeast(1f)
+            skyScene.projectedSun?.let { sun ->
+                val sunPos = Offset(sun.screenX, sun.screenY)
+                val sunRadius = max(14.dp.toPx(), (sun.state.angularDiameterDeg.toFloat() * 0.5f) * pxPerDeg)
+                val coronaColor = if (nightRedMode) Color(0xFFFF6B52) else Color(0xFFFFD54F)
+                val coreColor = if (nightRedMode) Color(0xFFFFB4A2) else Color(0xFFFFF8D6)
+
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(coronaColor.copy(alpha = 0.72f), coronaColor.copy(alpha = 0.22f), Color.Transparent),
+                        center = sunPos,
+                        radius = sunRadius * 3.4f
+                    ),
+                    radius = sunRadius * 3.4f,
+                    center = sunPos
+                )
+                drawCircle(color = coronaColor, radius = sunRadius * 1.08f, center = sunPos)
+                drawCircle(color = coreColor, radius = sunRadius * 0.88f, center = sunPos)
+
+                if (selectedSolarBody == "SUN") {
+                    drawCircle(
+                        color = highlightLineColor,
+                        radius = sunRadius + 10.dp.toPx(),
+                        center = sunPos,
+                        style = Stroke(width = 2.dp.toPx())
+                    )
+                }
+                if (showStarNames) {
+                    drawContext.canvas.nativeCanvas.drawText(
+                        "太阳",
+                        sunPos.x + sunRadius + 8.dp.toPx(),
+                        sunPos.y + 5.dp.toPx(),
+                        cardinalPaint.apply {
+                            textAlign = Paint.Align.LEFT
+                            textSize = 31f
+                        }
+                    )
+                    cardinalPaint.textAlign = Paint.Align.CENTER
+                    cardinalPaint.textSize = 32f
+                }
+            }
+
+            skyScene.projectedMoon?.let { moon ->
+                val moonPos = Offset(moon.screenX, moon.screenY)
+                val moonRadius = max(13.dp.toPx(), (moon.state.angularDiameterDeg.toFloat() * 0.5f) * pxPerDeg)
+                val glowColor = if (nightRedMode) Color(0xFFFF7A70) else Color(0xFFD8E8FF)
+                val litColor = if (nightRedMode) Color(0xFFFFB2A8) else Color(0xFFF6F4E8)
+                val darkColor = if (nightRedMode) Color(0xFF2B0B0D) else Color(0xFF1A2236)
+
+                // Soft lunar halo
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(glowColor.copy(alpha = (0.18f + 0.35f * moon.state.illuminationFraction.toFloat())), Color.Transparent),
+                        center = moonPos,
+                        radius = moonRadius * 2.8f
+                    ),
+                    radius = moonRadius * 2.8f,
+                    center = moonPos
+                )
+
+                // Unlit lunar disk
+                drawCircle(color = darkColor, radius = moonRadius, center = moonPos)
+
+                // Accurate lunar phase oriented toward the Sun on screen
+                val illum = moon.state.illuminationFraction.toFloat().coerceIn(0f, 1f)
+                if (illum > 0.01f) {
+                    val k = (2f * illum - 1f).coerceIn(-1f, 1f) // -1=New, 0=Quarter, +1=Full
+                    val rotDeg = Math.toDegrees(moon.brightLimbScreenAngleRad.toDouble()).toFloat()
+                    withTransform({
+                        translate(left = moonPos.x, top = moonPos.y)
+                        rotate(degrees = rotDeg, pivot = Offset.Zero)
+                    }) {
+                        if (illum >= 0.99f) {
+                            drawCircle(color = litColor, radius = moonRadius, center = Offset.Zero)
+                        } else {
+                            val litPath = Path()
+                            val outerRect = Rect(-moonRadius, -moonRadius, moonRadius, moonRadius)
+                            // Right semicircle (+X faces Sun)
+                            litPath.arcTo(outerRect, startAngleDegrees = -90f, sweepAngleDegrees = 180f, forceMoveTo = true)
+                            val termRx = abs(k) * moonRadius
+                            if (termRx < 0.5f) {
+                                litPath.lineTo(0f, -moonRadius)
+                            } else {
+                                val termRect = Rect(-termRx, -moonRadius, termRx, moonRadius)
+                                // k > 0 (gibbous): terminator bulges into left (-X) side -> sweep +180 from 90 to 270
+                                // k < 0 (crescent): terminator indents into right (+X) side -> sweep -180 from 90 to -90
+                                val sweep = if (k >= 0f) 180f else -180f
+                                litPath.arcTo(termRect, startAngleDegrees = 90f, sweepAngleDegrees = sweep, forceMoveTo = false)
+                            }
+                            litPath.close()
+                            drawPath(path = litPath, color = litColor)
+                        }
+                    }
+                }
+
+                // Subtle rim
+                drawCircle(
+                    color = litColor.copy(alpha = 0.55f),
+                    radius = moonRadius,
+                    center = moonPos,
+                    style = Stroke(width = 1.2.dp.toPx())
+                )
+
+                if (selectedSolarBody == "MOON") {
+                    drawCircle(
+                        color = highlightLineColor,
+                        radius = moonRadius + 10.dp.toPx(),
+                        center = moonPos,
+                        style = Stroke(width = 2.dp.toPx())
+                    )
+                }
+
+                if (showStarNames) {
+                    val pct = (moon.state.illuminationFraction * 100.0).roundToInt()
+                    drawContext.canvas.nativeCanvas.drawText(
+                        "月球 · ${moon.state.phaseNameZh} $pct%",
+                        moonPos.x + moonRadius + 8.dp.toPx(),
+                        moonPos.y + 5.dp.toPx(),
+                        starLabelPaint
+                    )
+                }
+            }
+
             // 2d. Draw Cardinal Compass Marks along Horizon
             for ((label, x, y) in skyScene.cardinalMarks) {
                 drawContext.canvas.nativeCanvas.drawText(label, x, y - 8.dp.toPx(), cardinalPaint)
@@ -439,14 +593,21 @@ fun ArSkyScreen(
                 center = Offset(cx, cy)
             )
 
-            // 2f. Directional Finder Arrow if user is searching for a specific constellation
-            val targetConst = guideConstellation
-            if (targetConst != null) {
-                val cVecJ2000 = StarCatalog.constellationCentroids[targetConst.id]
-                if (cVecJ2000 != null) {
-                    val lstDeg = AstronomyEngine.localSiderealTimeDeg(currentEpochMillis, observerLocation.longitudeDeg)
-                    val (tRa, tDec) = Vec3.toRaDec(cVecJ2000)
-                    val tEnu = AstronomyEngine.raDecToEnu(tRa, tDec, lstDeg, observerLocation.latitudeDeg)
+            // 2f. Directional Finder Arrow for Moon, Sun, or a Constellation
+            val finderEnu: Vec3? = when (guideSolarBody) {
+                "MOON" -> skyScene.moonState.enu
+                "SUN" -> skyScene.sunState.enu
+                else -> guideConstellation?.let { targetConst ->
+                    StarCatalog.constellationCentroids[targetConst.id]?.let { cVecJ2000 ->
+                        val lstDeg = AstronomyEngine.localSiderealTimeDeg(currentEpochMillis, observerLocation.longitudeDeg)
+                        val (tRa, tDec) = Vec3.toRaDec(cVecJ2000)
+                        AstronomyEngine.raDecToEnu(tRa, tDec, lstDeg, observerLocation.latitudeDeg)
+                    }
+                }
+            }
+            if (finderEnu != null) {
+                run {
+                    val tEnu = finderEnu
                     val dx = tEnu.dot(activeAttitude.right).toFloat()
                     val dy = -tEnu.dot(activeAttitude.up).toFloat()
                     val dz = tEnu.dot(activeAttitude.forward).toFloat()
@@ -508,11 +669,13 @@ fun ArSkyScreen(
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold
                         )
-                        val aimedLabel = skyScene.centeredStar?.let {
-                            "${it.star.nameZh} · ${it.constellationNameZh}"
-                        } ?: skyScene.centeredConstellation?.let {
-                            "${it.nameZh} · ${it.nameLatin}"
-                        } ?: "对准夜空查看星图"
+                        val aimedLabel = when {
+                            skyScene.isMoonCentered -> "月球 · ${skyScene.moonState.phaseNameZh} ${(skyScene.moonState.illuminationFraction * 100.0).roundToInt()}%"
+                            skyScene.isSunCentered -> "太阳 · ${skyScene.sunState.constellationNameZh.ifBlank { "Sun" }}"
+                            skyScene.centeredStar != null -> "${skyScene.centeredStar.star.nameZh} · ${skyScene.centeredStar.constellationNameZh}"
+                            skyScene.centeredConstellation != null -> "${skyScene.centeredConstellation.nameZh} · ${skyScene.centeredConstellation.nameLatin}"
+                            else -> "对准夜空查看星图"
+                        }
                         Text(
                             text = aimedLabel,
                             color = Color.White,
@@ -605,7 +768,12 @@ fun ArSkyScreen(
             }
 
             // Active Finder Guide Banner
-            guideConstellation?.let { target ->
+            val activeGuideName = when (guideSolarBody) {
+                "MOON" -> "月球 (${skyScene.moonState.phaseNameZh})"
+                "SUN" -> "太阳"
+                else -> guideConstellation?.nameZh
+            }
+            activeGuideName?.let { targetName ->
                 Surface(
                     color = Color(0xDD1A2744),
                     shape = RoundedCornerShape(12.dp),
@@ -619,13 +787,16 @@ fun ArSkyScreen(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            text = "寻星引导中：请顺着中心黄色箭头转动手机寻找【${target.nameZh}】",
+                            text = "寻星引导中：请顺着中心黄色箭头转动手机寻找【$targetName】",
                             color = highlightLineColor,
                             fontSize = 12.sp,
                             modifier = Modifier.weight(1f)
                         )
                         TextButton(
-                            onClick = { guideConstellation = null },
+                            onClick = {
+                                guideConstellation = null
+                                guideSolarBody = null
+                            },
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
                         ) {
                             Text("结束", color = Color.White, fontSize = 12.sp)
@@ -675,8 +846,8 @@ fun ArSkyScreen(
                 .padding(horizontal = 14.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // Selected Star or Constellation Detail Card
-            if (selectedStar != null || selectedConstellation != null) {
+            // Selected Moon, Sun, Star, or Constellation Detail Card
+            if (selectedSolarBody != null || selectedStar != null || selectedConstellation != null) {
                 Surface(
                     color = cardBg,
                     shape = RoundedCornerShape(20.dp),
@@ -689,18 +860,62 @@ fun ArSkyScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            val title = selectedStar?.let {
-                                "${it.star.nameZh} · ${it.star.nameEn} (${it.star.bayer})"
-                            } ?: "${selectedConstellation?.nameZh} · ${selectedConstellation?.nameLatin}"
+                            val title = when (selectedSolarBody) {
+                                "MOON" -> "月球 · ${skyScene.moonState.phaseNameZh} (${"%.1f%%".format(skyScene.moonState.illuminationFraction * 100.0)})"
+                                "SUN" -> "太阳 · Sun"
+                                else -> selectedStar?.let {
+                                    "${it.star.nameZh} · ${it.star.nameEn} (${it.star.bayer})"
+                                } ?: "${selectedConstellation?.nameZh} · ${selectedConstellation?.nameLatin}"
+                            }
                             Text(title, color = highlightLineColor, fontWeight = FontWeight.Bold, fontSize = 17.sp, modifier = Modifier.weight(1f))
                             IconButton(
                                 onClick = {
+                                    selectedSolarBody = null
                                     selectedStar = null
                                     selectedConstellation = null
                                 },
                                 modifier = Modifier.size(28.dp)
                             ) {
                                 Icon(Icons.Default.Close, contentDescription = "关闭", tint = Color.White.copy(alpha = 0.75f))
+                            }
+                        }
+
+                        if (selectedSolarBody == "MOON") {
+                            val m = skyScene.moonState
+                            val dir = AstronomyEngine.compassLabel(m.azimuthDeg)
+                            val constSuffix = if (m.constellationNameZh.isNotBlank()) "  |  位于${m.constellationNameZh}" else ""
+                            Text(
+                                text = "方位：$dir ${"%.1f°".format(m.azimuthDeg)}  |  仰角：${"%+.1f°".format(m.altitudeDeg)}$constSuffix",
+                                color = accentColor,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                text = "赤经 ${"%.2f".format(m.raHours)}h 赤纬 ${"%+.1f°".format(m.decDeg)}  |  月龄 ${"%.1f".format(m.lunarAgeDays)}天  |  距离 ${"%.1f".format(m.distanceKm / 10000.0)}万km  |  视直径 ${"%.2f°".format(m.angularDiameterDeg)}",
+                                color = Color.White.copy(alpha = 0.85f),
+                                fontSize = 12.sp
+                            )
+                        } else if (selectedSolarBody == "SUN") {
+                            val s = skyScene.sunState
+                            val dir = AstronomyEngine.compassLabel(s.azimuthDeg)
+                            val constSuffix = if (s.constellationNameZh.isNotBlank()) "  |  位于${s.constellationNameZh}" else ""
+                            Text(
+                                text = "方位：$dir ${"%.1f°".format(s.azimuthDeg)}  |  仰角：${"%+.1f°".format(s.altitudeDeg)}$constSuffix",
+                                color = accentColor,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                text = "赤经 ${"%.2f".format(s.raHours)}h 赤纬 ${"%+.1f°".format(s.decDeg)}  |  距离 ${"%.3f".format(s.distanceAu)} AU  |  视直径 ${"%.2f°".format(s.angularDiameterDeg)}",
+                                color = Color.White.copy(alpha = 0.85f),
+                                fontSize = 12.sp
+                            )
+                            if (s.altitudeDeg > -2.0) {
+                                Text(
+                                    text = "安全提示：请勿用裸眼或未装太阳滤光膜的望远镜直视太阳。",
+                                    color = Color(0xFFFFB74D),
+                                    fontSize = 12.sp
+                                )
                             }
                         }
 
@@ -809,13 +1024,76 @@ fun ArSkyScreen(
                         .padding(bottom = 28.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Text("寻星向导 · 选择要寻找的星座", fontWeight = FontWeight.Bold, fontSize = 18.sp, color = accentColor)
-                    Text("点击任意星座后，AR 主界面会出现方向引导箭头带您对准该星座", fontSize = 13.sp, color = Color.White.copy(alpha = 0.7f))
+                    Text("寻星向导 · 太阳、月球与 88 星座", fontWeight = FontWeight.Bold, fontSize = 18.sp, color = accentColor)
+                    Text("点击目标后，AR 主界面会出现方向引导箭头带您对准目标位置", fontSize = 13.sp, color = Color.White.copy(alpha = 0.7f))
 
                     LazyColumn(
                         modifier = Modifier.heightIn(max = 380.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+                        item {
+                            val m = skyScene.moonState
+                            val pct = (m.illuminationFraction * 100.0).roundToInt()
+                            val altStatus = if (m.altitudeDeg >= 0.0) "仰角 ${"%+.0f°".format(m.altitudeDeg)}" else "地平线下 ${"%.0f°".format(m.altitudeDeg)}"
+                            Surface(
+                                color = Color(0xFF1B2B52),
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, highlightLineColor.copy(alpha = 0.45f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        guideSolarBody = "MOON"
+                                        guideConstellation = null
+                                        selectedSolarBody = "MOON"
+                                        selectedStar = null
+                                        selectedConstellation = null
+                                        showSearchSheet = false
+                                    }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("月球 · ${m.phaseNameZh} $pct%", fontWeight = FontWeight.Bold, color = Color.White)
+                                        Text("${AstronomyEngine.compassLabel(m.azimuthDeg)} ${"%.0f°".format(m.azimuthDeg)} · $altStatus", fontSize = 12.sp, color = highlightLineColor)
+                                    }
+                                    Icon(Icons.Default.MyLocation, contentDescription = null, tint = highlightLineColor)
+                                }
+                            }
+                        }
+                        item {
+                            val s = skyScene.sunState
+                            val altStatus = if (s.altitudeDeg >= 0.0) "仰角 ${"%+.0f°".format(s.altitudeDeg)}" else "地平线下 ${"%.0f°".format(s.altitudeDeg)}"
+                            Surface(
+                                color = Color(0xFF1B2B52),
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, Color(0xFFFFD54F).copy(alpha = 0.45f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        guideSolarBody = "SUN"
+                                        guideConstellation = null
+                                        selectedSolarBody = "SUN"
+                                        selectedStar = null
+                                        selectedConstellation = null
+                                        showSearchSheet = false
+                                    }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("太阳 · Sun", fontWeight = FontWeight.Bold, color = Color.White)
+                                        Text("${AstronomyEngine.compassLabel(s.azimuthDeg)} ${"%.0f°".format(s.azimuthDeg)} · $altStatus", fontSize = 12.sp, color = Color(0xFFFFD54F))
+                                    }
+                                    Icon(Icons.Default.MyLocation, contentDescription = null, tint = Color(0xFFFFD54F))
+                                }
+                            }
+                        }
                         items(StarCatalog.constellations) { c ->
                             Surface(
                                 color = Color(0xFF152242),
@@ -823,7 +1101,9 @@ fun ArSkyScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clickable {
+                                        guideSolarBody = null
                                         guideConstellation = c
+                                        selectedSolarBody = null
                                         selectedConstellation = c
                                         selectedStar = null
                                         showSearchSheet = false

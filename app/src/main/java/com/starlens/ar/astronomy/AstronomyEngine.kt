@@ -124,7 +124,13 @@ object AstronomyEngine {
         val cardinalMarks: List<Triple<String, Float, Float>>,
         val horizonLinePoints: List<Pair<Float, Float>>,
         val centeredConstellation: Constellation?,
-        val centeredStar: ProjectedStar?
+        val centeredStar: ProjectedStar?,
+        val sunState: SunState,
+        val moonState: MoonState,
+        val projectedSun: ProjectedSun?,
+        val projectedMoon: ProjectedMoon?,
+        val isSunCentered: Boolean,
+        val isMoonCentered: Boolean
     )
 
     fun computeSkyScene(
@@ -258,6 +264,39 @@ object AstronomyEngine {
             if (pt != null) horizonPts.add(pt)
         }
 
+        val sunState = SolarLunarEphemeris.computeSun(epochMillis, observer)
+        val moonState = SolarLunarEphemeris.computeMoon(epochMillis, observer, sunState)
+
+        val projectedSun = projectEnuToScreen(sunState.enu, attitude, screenWidth, screenHeight, horizontalFovDeg, 0.18f)?.let { (sx, sy) ->
+            ProjectedSun(state = sunState, screenX = sx, screenY = sy)
+        }
+        val projectedMoon = projectEnuToScreen(moonState.enu, attitude, screenWidth, screenHeight, horizontalFovDeg, 0.18f)?.let { (mx, my) ->
+            // Tangent direction from Moon toward Sun on the celestial sphere, projected into screen coordinates
+            val m = moonState.enu
+            val s = sunState.enu
+            val tangent = (s - m * s.dot(m)).normalized()
+            val dirX = tangent.dot(attitude.right)
+            val dirY = -tangent.dot(attitude.up)
+            val brightAngleRad = atan2(dirY, dirX).toFloat()
+            ProjectedMoon(
+                state = moonState,
+                screenX = mx,
+                screenY = my,
+                brightLimbScreenAngleRad = brightAngleRad
+            )
+        }
+
+        val isMoonCentered = projectedMoon != null && run {
+            val dx = projectedMoon.screenX - centerX
+            val dy = projectedMoon.screenY - centerY
+            dx * dx + dy * dy < reticleRadiusSq * 2.2f
+        }
+        val isSunCentered = !isMoonCentered && projectedSun != null && run {
+            val dx = projectedSun.screenX - centerX
+            val dy = projectedSun.screenY - centerY
+            dx * dx + dy * dy < reticleRadiusSq * 2.2f
+        }
+
         return SkyScene(
             projectedStars = projectedStars,
             projectedConstellations = finalConstellations,
@@ -265,7 +304,13 @@ object AstronomyEngine {
             horizonLinePoints = horizonPts,
             centeredConstellation = bestCenterStar?.let { StarCatalog.constellationById[it.star.constellationId] }
                 ?: centeredConstellation,
-            centeredStar = bestCenterStar
+            centeredStar = bestCenterStar,
+            sunState = sunState,
+            moonState = moonState,
+            projectedSun = projectedSun,
+            projectedMoon = projectedMoon,
+            isSunCentered = isSunCentered,
+            isMoonCentered = isMoonCentered
         )
     }
 
