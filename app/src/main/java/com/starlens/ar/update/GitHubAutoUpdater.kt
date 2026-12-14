@@ -64,26 +64,64 @@ object GitHubAutoUpdater {
     }
 
     /**
-     * Semantic version comparison: returns true if [remoteTag] (e.g. "v1.2.0") is strictly newer than [localVersion] (e.g. "1.1.1").
+     * Semantic version comparison: returns true if [remoteTag] (e.g. "v1.2.11") is strictly newer than [localVersion] (e.g. "1.2.10").
+     * Properly handles pre-release suffixes such as "-rc.1" so a pre-release is never considered newer than its stable release.
      */
     fun isRemoteNewer(localVersion: String, remoteTag: String): Boolean {
-        val localParts = extractVersionNumbers(localVersion)
-        val remoteParts = extractVersionNumbers(remoteTag)
-        if (remoteParts.isEmpty()) return false
-        val maxLen = maxOf(localParts.size, remoteParts.size)
+        val (localCore, localPre) = splitVersion(localVersion)
+        val (remoteCore, remotePre) = splitVersion(remoteTag)
+        if (remoteCore.isEmpty()) return false
+
+        val maxLen = maxOf(localCore.size, remoteCore.size)
         for (i in 0 until maxLen) {
-            val l = localParts.getOrElse(i) { 0 }
-            val r = remoteParts.getOrElse(i) { 0 }
+            val l = localCore.getOrElse(i) { 0 }
+            val r = remoteCore.getOrElse(i) { 0 }
             if (r > l) return true
             if (r < l) return false
         }
-        return false
+
+        // Core versions are equal: stable (null pre-release) > pre-release
+        if (localPre == null && remotePre == null) return false
+        if (localPre != null && remotePre == null) return true
+        if (localPre == null && remotePre != null) return false
+
+        return comparePreRelease(localPre!!, remotePre!!) < 0
     }
 
     internal fun extractVersionNumbers(ver: String): List<Int> {
-        return Regex("\\d+").findAll(ver)
+        return splitVersion(ver).first
+    }
+
+    private fun splitVersion(ver: String): Pair<List<Int>, String?> {
+        val clean = ver.trim().removePrefix("v").removePrefix("V").substringBefore('+')
+        val dashIdx = clean.indexOf('-')
+        val coreStr = if (dashIdx >= 0) clean.substring(0, dashIdx) else clean
+        val preStr = if (dashIdx >= 0) clean.substring(dashIdx + 1).trim().takeIf { it.isNotEmpty() } else null
+        val coreNums = Regex("\\d+").findAll(coreStr)
             .mapNotNull { it.value.toIntOrNull() }
             .toList()
+        return Pair(coreNums, preStr)
+    }
+
+    private fun comparePreRelease(localPre: String, remotePre: String): Int {
+        val lParts = localPre.split('.', '-')
+        val rParts = remotePre.split('.', '-')
+        val maxLen = maxOf(lParts.size, rParts.size)
+        for (i in 0 until maxLen) {
+            if (i >= lParts.size) return -1
+            if (i >= rParts.size) return 1
+            val lp = lParts[i]
+            val rp = rParts[i]
+            val ln = lp.toIntOrNull()
+            val rn = rp.toIntOrNull()
+            val cmp = if (ln != null && rn != null) {
+                ln.compareTo(rn)
+            } else {
+                lp.compareTo(rp, ignoreCase = true)
+            }
+            if (cmp != 0) return cmp
+        }
+        return 0
     }
 
     /**
