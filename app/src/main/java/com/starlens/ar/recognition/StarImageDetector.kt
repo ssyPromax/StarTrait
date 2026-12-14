@@ -28,10 +28,7 @@ data class DetectedStarBlob(
  */
 object StarImageDetector {
 
-    // 16-point circle offsets for r = 4, 5, 7, 9
-    private val ring4X = intArrayOf(4, 4, 3, 2, 0, -2, -3, -4, -4, -4, -3, -2, 0, 2, 3, 4)
-    private val ring4Y = intArrayOf(0, 2, 3, 4, 4, 4, 3, 2, 0, -2, -3, -4, -4, -4, -3, -2)
-
+    // 16-point circle offsets for radii 5, 8, and 11.
     private val ring5X = intArrayOf(5, 5, 4, 2, 0, -2, -4, -5, -5, -5, -4, -2, 0, 2, 4, 5)
     private val ring5Y = intArrayOf(0, 2, 4, 5, 5, 5, 4, 2, 0, -2, -4, -5, -5, -5, -4, -2)
 
@@ -65,7 +62,6 @@ object StarImageDetector {
         // 1. Tile-based local background median, open-sky upper envelope (for silhouette/tree-gap rejection), and local noise sigma
         val gridCols = 28
         val gridRows = 28
-        val tileBg = FloatArray(gridCols * gridRows)
         val tileUpper = FloatArray(gridCols * gridRows)
         val tileSigma = FloatArray(gridCols * gridRows)
         val buf = FloatArray(300)
@@ -93,13 +89,11 @@ object StarImageDetector {
                 if (cnt > 4) {
                     buf.sort(0, cnt)
                     val med = buf[cnt / 2]
-                    tileBg[idx] = buf[(cnt * 40) / 100]
                     tileUpper[idx] = buf[(cnt * 86) / 100]
                     for (k in 0 until cnt) diffBuf[k] = abs(buf[k] - med)
                     diffBuf.sort(0, cnt)
                     tileSigma[idx] = (diffBuf[cnt / 2] * 1.4826f).coerceIn(1.1f, 16.0f)
                 } else {
-                    tileBg[idx] = 0f
                     tileUpper[idx] = 0f
                     tileSigma[idx] = 2.0f
                 }
@@ -148,32 +142,32 @@ object StarImageDetector {
             }
         } else {
             // Separable 5-tap Gaussian [1, 4, 6, 4, 1]/16 for blurry / out-of-focus / low-clarity photos
-            val tmp = FloatArray(total)
+            // Emit each vertical result as soon as the fifth horizontal row is ready.
+            val rows = Array(5) { FloatArray(width) }
             for (y in 0 until height) {
                 val ro = y * width
+                val r4 = rows[y % 5]
                 for (x in 2 until width - 2) {
-                    tmp[ro + x] = (
+                    r4[x] = (
                         rawLum[ro + x - 2] + 4f * rawLum[ro + x - 1] + 6f * rawLum[ro + x] +
                         4f * rawLum[ro + x + 1] + rawLum[ro + x + 2]
                     ) / 16f
                 }
-            }
-            for (y in 2 until height - 2) {
-                val r0 = (y - 2) * width
-                val r1 = (y - 1) * width
-                val r2 = y * width
-                val r3 = (y + 1) * width
-                val r4 = (y + 2) * width
+                if (y < 4) continue
+                val r0 = rows[(y - 4) % 5]
+                val r1 = rows[(y - 3) % 5]
+                val r2 = rows[(y - 2) % 5]
+                val r3 = rows[(y - 1) % 5]
+                val out = (y - 2) * width
                 for (x in 2 until width - 2) {
-                    filtered[r2 + x] = (
-                        tmp[r0 + x] + 4f * tmp[r1 + x] + 6f * tmp[r2 + x] + 4f * tmp[r3 + x] + tmp[r4 + x]
+                    filtered[out + x] = (
+                        r0[x] + 4f * r1[x] + 6f * r2[x] + 4f * r3[x] + r4[x]
                     ) / 16f
                 }
             }
         }
 
-        val snrPrimary = if (softFocusMode) 2.55f else 3.35f
-        var candidates = scanPointSources(
+        val candidates = scanPointSources(
             rawLum = rawLum,
             filtered = filtered,
             skyEnvelopeGrid = skyEnvelopeGrid,
@@ -182,25 +176,8 @@ object StarImageDetector {
             gridRows = gridRows,
             width = width,
             height = height,
-            snrThreshold = snrPrimary,
             softFocusMode = softFocusMode
         )
-
-        // Adaptive low-contrast fallback if very few stars detected
-        if (candidates.size < 18) {
-            candidates = scanPointSources(
-                rawLum = rawLum,
-                filtered = filtered,
-                skyEnvelopeGrid = skyEnvelopeGrid,
-                smoothSigmaGrid = smoothSigmaGrid,
-                gridCols = gridCols,
-                gridRows = gridRows,
-                width = width,
-                height = height,
-                snrThreshold = if (softFocusMode) 2.0f else 2.35f,
-                softFocusMode = softFocusMode
-            )
-        }
 
         // 3. Non-maximum suppression (small radius so close clusters like Pleiades keep individual stars!)
         val sorted = candidates.sortedByDescending { it.snr * (0.7f + 0.3f * it.sharpness) }
@@ -309,7 +286,6 @@ object StarImageDetector {
         gridRows: Int,
         width: Int,
         height: Int,
-        snrThreshold: Float,
         softFocusMode: Boolean
     ): List<DetectedStarBlob> {
         val margin = 12
@@ -317,23 +293,32 @@ object StarImageDetector {
         val innerY = if (softFocusMode) ring8Y else ring5Y
         val outerX = if (softFocusMode) ring11X else ring8X
         val outerY = if (softFocusMode) ring11Y else ring8Y
+        val innerOffsets = IntArray(16) { innerY[it] * width + innerX[it] }
+        val outerOffsets = IntArray(16) { outerY[it] * width + outerX[it] }
 
         val ringValsInner = FloatArray(16)
         val ringSorted = FloatArray(16)
         val ringAbsDiff = FloatArray(16)
         val ringValsOuter = FloatArray(16)
         val results = ArrayList<DetectedStarBlob>(256)
-
+        // Collect the low-contrast fallback in scan order until it is no longer needed.
+        val fallback = ArrayList<DetectedStarBlob>()
+        val minPrimaryCount = 18
+        val primarySnr = if (softFocusMode) 2.55f else 3.35f
+        val fallbackSnr = if (softFocusMode) 2.0f else 2.35f
         val minAbsProm = if (softFocusMode) 2.6f else 4.0f
 
         for (y in margin until height - margin) {
             val gy = ((y * gridRows) / height).coerceIn(0, gridRows - 1)
             val rCurr = y * width
             for (x in margin until width - margin) {
-                val centerVal = filtered[rCurr + x]
-                val gx = ((x * gridCols) / width).coerceIn(0, gridCols - 1)
-                val localSigma = smoothSigmaGrid[gy * gridCols + gx]
-                val skyEnv = skyEnvelopeGrid[gy * gridCols + gx]
+                val pos = rCurr + x
+                val centerVal = filtered[pos]
+                // Reject slopes and plateaus cheaply, preserving the first-in-scan tie rule.
+                if (centerVal < minAbsProm ||
+                    filtered[pos - 1] >= centerVal || filtered[pos + 1] > centerVal ||
+                    filtered[pos - width] >= centerVal || filtered[pos + width] > centerVal
+                ) continue
 
                 // Quick local maximum check in 5x5 neighborhood
                 var isMax = true
@@ -354,14 +339,21 @@ object StarImageDetector {
                 var ringMin = Float.MAX_VALUE
                 var ringMax = -Float.MAX_VALUE
                 for (k in 0 until 16) {
-                    val v = filtered[(y + innerY[k]) * width + (x + innerX[k])]
+                    val v = filtered[pos + innerOffsets[k]]
                     ringValsInner[k] = v
                     ringSorted[k] = v
                     if (v < ringMin) ringMin = v
                     if (v > ringMax) ringMax = v
                 }
+                // The ring minimum bounds prominence from above, even before sorting.
+                if (centerVal - ringMin < minAbsProm) continue
                 ringSorted.sort()
                 val ringMed = (ringSorted[7] + ringSorted[8]) * 0.5f
+                val prominence = centerVal - ringMed
+                val cell = gy * gridCols + (x * gridCols) / width
+                val localSigma = smoothSigmaGrid[cell]
+                val snrThreshold = if (results.size < minPrimaryCount) fallbackSnr else primarySnr
+                if (prominence < max(minAbsProm, localSigma * snrThreshold)) continue
                 // StarTools-inspired Cloud & Wisp Annulus MAD Contrast Gate:
                 // Around cloud wisps, cloud rims, or foliage edges, the annulus MAD (`annSigma`) spikes sharply,
                 // automatically suppressing false cloud knots while preserving real stars!
@@ -372,9 +364,8 @@ object StarImageDetector {
                 val annMad = (ringAbsDiff[7] + ringAbsDiff[8]) * 0.5f * 1.4826f
                 val effectiveSigma = max(localSigma, annMad * 0.85f)
 
-                val prominence = centerVal - ringMed
-                val minRequired = max(minAbsProm, effectiveSigma * snrThreshold)
-                if (prominence < minRequired) continue
+                if (prominence < effectiveSigma * snrThreshold) continue
+                val isPrimary = prominence >= effectiveSigma * primarySnr
 
                 val rawPeak = rawLum[rCurr + x]
                 val isSaturatedBright = rawPeak >= 246f && prominence > 70f
@@ -383,6 +374,7 @@ object StarImageDetector {
                 // If dark silhouette pixels (leaves, branches, buildings) sit on the ring (`ringMin < 0.54 * skyEnv`)
                 // AND the peak doesn't rise clearly above the adjacent open-sky brightness `skyEnv`,
                 // it is 100% a sky gap peeking through dark foliage, NOT a star!
+                val skyEnv = skyEnvelopeGrid[cell]
                 if (skyEnv > 18f && ringMin < skyEnv * 0.54f && rawPeak < skyEnv + max(11f, localSigma * 4.0f)) {
                     continue
                 }
@@ -411,7 +403,7 @@ object StarImageDetector {
                 var outerHighCount = 0
                 val outerHighThresh = ringMed + prominence * 0.42f
                 for (k in 0 until 16) {
-                    val ov = filtered[(y + outerY[k]) * width + (x + outerX[k])]
+                    val ov = filtered[pos + outerOffsets[k]]
                     ringValsOuter[k] = ov
                     outerSum += ov
                     if (ov > outerHighThresh) outerHighCount++
@@ -511,20 +503,20 @@ object StarImageDetector {
                 val snr = prominence / localSigma
                 val sharpness = (prominence / max(1.0f, prominence * 0.2f + max(0f, outerMeanExcess) * 3.0f)).coerceIn(0.4f, 3.0f)
 
-                results.add(
-                    DetectedStarBlob(
-                        x = cx,
-                        y = cy,
-                        normX = (cx / width).coerceIn(0f, 1f),
-                        normY = (cy / height).coerceIn(0f, 1f),
-                        flux = sumW,
-                        peakSignal = prominence,
-                        snr = snr,
-                        sharpness = sharpness
-                    )
+                val blob = DetectedStarBlob(
+                    x = cx,
+                    y = cy,
+                    normX = (cx / width).coerceIn(0f, 1f),
+                    normY = (cy / height).coerceIn(0f, 1f),
+                    flux = sumW,
+                    peakSignal = prominence,
+                    snr = snr,
+                    sharpness = sharpness
                 )
+                if (isPrimary) results.add(blob)
+                if (results.size < minPrimaryCount) fallback.add(blob)
             }
         }
-        return results
+        return if (results.size < minPrimaryCount) fallback else results
     }
 }

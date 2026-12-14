@@ -770,7 +770,7 @@ object StarPlateSolver {
         n[3][0] = n[0][3]; n[3][1] = n[1][3]; n[3][2] = n[2][3]; n[3][3] = -sxx - syy + szz
 
         val v = Array(4) { r -> DoubleArray(4) { c -> if (r == c) 1.0 else 0.0 } }
-        repeat(24) {
+        for (iteration in 0 until 24) {
             var maxOff = 0.0
             var p = 0
             var q = 1
@@ -780,7 +780,7 @@ object StarPlateSolver {
                     if (a > maxOff) { maxOff = a; p = r; q = c }
                 }
             }
-            if (maxOff < 1e-13) return@repeat
+            if (maxOff < 1e-13) break
 
             val diff = n[q][q] - n[p][p]
             val t = if (abs(diff) < 1e-15) {
@@ -909,7 +909,7 @@ object StarPlateSolver {
         fovOption: FovRangeOption = FovRangeOption.AUTO,
         onProgress: ((SolveProgress) -> Unit)? = null
     ): PhotoSolveResult {
-        if (blobs.size < 3) {
+        if (blobs.size < 4) {
             return failedResult(
                 blobs.size,
                 "仅检测到 ${blobs.size} 个有效星点（已过滤云雾、模糊噪斑与亮线），至少需要 4 颗清晰恒星才能解算。"
@@ -1064,8 +1064,14 @@ object StarPlateSolver {
             }
         }
 
+        // Confirm a plausible long-lens solution against detections held out of
+        // the initial fit before spending time on the much larger deep index.
+        val preliminary = if (!earlyStoppedAt99 && willDeep) evaluateMostProbableSolution(candidates, minIndep) else null
+        val confirmed = preliminary != null && preliminary.independentInliers >= 9 &&
+            preliminary.logOdds >= 32.0 && preliminary.focalPx > imageWidth * 1.7 &&
+            hasHeldOutSupport(preliminary, blobs, seeds, imageWidth, imageHeight)
         // ==================== STAGE B2: Deep Narrow-Field Tycho-2 Index (0°..9.5°, descending) ====================
-        if (willDeep && !earlyStoppedAt99) {
+        if (willDeep && !earlyStoppedAt99 && !confirmed) {
             val deepTag = if (!isExplicitUserFov) {
                 "0°~6°"
             } else {
@@ -1185,7 +1191,7 @@ object StarPlateSolver {
             val hint = if (isExplicitUserFov) {
                 "已遍历【${fovOption.label} (${FovRangeOption.formatFovDeg(fovOption.minFovDeg)}~${FovRangeOption.formatFovDeg(fovOption.maxFovDeg)})】共 $traversedFovCount 个视场取值，若不确定拍摄镜头焦距，可切换为【自动盲解】重试。"
             } else {
-                "盲测已从大到小遍历全视场共 $traversedFovCount 个取值，但未达到安全置信阈值。若照片经过裁剪或对比度极低，可尝试手动指定焦段。"
+                "盲测已遍历全视场共 $traversedFovCount 个取值，但未达到安全置信阈值。若照片经过裁剪或对比度极低，可尝试手动指定焦段。"
             }
             return failedResult(
                 blobs.size,
@@ -1195,7 +1201,7 @@ object StarPlateSolver {
 
         emitProgress(0.97f, "正在匹配全图 Tycho-2 亮暗恒星...", 0.2, force = true)
         val result = buildAdaptiveTycho2Result(
-            solution = winner,
+            solution = refineWinner(winner, blobs, imageWidth, imageHeight),
             blobs = blobs,
             imageWidth = imageWidth,
             imageHeight = imageHeight,
@@ -1204,10 +1210,80 @@ object StarPlateSolver {
         emitProgress(1.0f, "识别完成", 0.0, force = true)
         val evalPrefix = when {
             earlyStoppedAt99 -> "已命中 99% 高置信度，提前结束遍历（视场 ${"%.1f°".format(result.horizontalFovDeg)}）· "
-            !isExplicitUserFov -> "盲测已由大到小遍历全视场（$traversedFovCount 档，评估 ${validCandidates.size} 个候选后择优，最可能视场 ${"%.1f°".format(result.horizontalFovDeg)}）· "
+            confirmed -> "独立星点复核通过，提前结束遍历 · "
+            !isExplicitUserFov -> "盲测已遍历全视场（$traversedFovCount 档，评估 ${validCandidates.size} 个候选后择优，最可能视场 ${"%.1f°".format(result.horizontalFovDeg)}）· "
             else -> "已遍历【${fovOption.label}】全部 $traversedFovCount 档视场取值 · "
         }
         return result.copy(statusMessage = evalPrefix + result.statusMessage)
+    }
+
+    private fun hasHeldOutSupport(sol: CameraSolution, blobs: List<DetectedStarBlob>, seeds: List<DetectedStarBlob>, w: Int, h: Int): Boolean {
+        // The widest verification pass can consume up to 180 detections.
+        val limit = 180
+        if (blobs.size < limit + 12) return false
+        val matches = buildAdaptiveTycho2Result(sol, blobs, w, h, max(w, h).toDouble()).identifiedStars
+        val heldOut = blobs.drop(limit).toHashSet()
+        heldOut.removeAll(seeds.toSet())
+        val tight = matches.filter { it.detectedBlob in heldOut && it.pixelErrorPx < max(w, h) * 0.0025 }
+        return tight.size >= 12 && tight.map { (it.normX >= 0.5f) to (it.normY >= 0.5f) }.distinct().size >= 3
+    }
+
+    // Refit only the winning hypothesis. Use progressively smaller residual
+    // weights so chance matches at the edge of the gate have little leverage.
+    private fun refineWinner(sol: CameraSolution, blobs: List<DetectedStarBlob>, w: Int, h: Int): CameraSolution {
+        val size = max(w, h).toDouble()
+        val stars = buildAdaptiveTycho2Result(sol, blobs, w, h, size).identifiedStars
+        if (stars.size < 12) return sol
+        val cx = w * 0.5
+        val cy = h * 0.5
+        val sky = stars.map { it.star.j2000Vec }
+        val weights = DoubleArray(stars.size)
+        var current = sol
+        for (step in 0 until 8) {
+            val radius = max(1.0, size * 0.006 * 0.72.pow(step))
+            var a = 0.0; var b = 0.0; var c = 0.0
+            var d = 0.0; var e = 0.0
+            var support = 0
+            for (i in stars.indices) {
+                val point = stars[i].detectedBlob ?: return sol
+                val v = current.rotCamToJ2000.mulTranspose(sky[i])
+                if (v.z <= 0.12) return sol
+                val x = v.x / v.z
+                val y = v.y / v.z
+                val r2 = x*x + y*y
+                val px = if (sol.mirroredX) point.x - cx else cx - point.x
+                val py = cy - point.y
+                val scale = current.focalPx * (1.0 + current.radialK1 * r2)
+                val error = hypot(px - x*scale, py - y*scale)
+                val weight = 1.0 / (1.0 + (error/radius).pow(2))
+                weights[i] = weight
+                if (error < radius) support++
+                val dot = weight * (x*px + y*py)
+                a += weight*r2
+                b += weight*r2*r2
+                c += weight*r2*r2*r2
+                d += dot
+                e += dot*r2
+            }
+            if (support < 10 || a < 1e-8) break
+            val det = a*c - b*b
+            val fitDistortion = det > 1e-8 && support >= 20 && sol.focalPx < w * 2.8
+            val f = if (fitDistortion) (d*c - e*b)/det else d/(a + b*current.radialK1)
+            val k = if (fitDistortion) (a*e - b*d)/det/f else current.radialK1
+            if (f !in sol.focalPx*0.95..sol.focalPx*1.05 || k !in -0.20..0.14) break
+            val rays = stars.map {
+                val p = it.detectedBlob!!
+                pixelToCamVec(p.x, p.y, cx, cy, f, k, sol.mirroredX)
+            }
+            current = sol.copy(rotCamToJ2000 = solveRotationHorn(rays, sky, weights), focalPx = f, radialK1 = k)
+        }
+        fun medianError(model: CameraSolution): Double = stars.map {
+            val p = it.detectedBlob!!
+            val q = j2000ToPixel(it.star.j2000Vec, model.rotCamToJ2000, cx, cy,
+                model.focalPx, model.radialK1, model.mirroredX)
+            if (q == null) Double.POSITIVE_INFINITY else hypot((p.x - q.first).toDouble(), (p.y - q.second).toDouble())
+        }.sorted()[stars.size / 2]
+        return if (medianError(current) < medianError(sol)) current else sol
     }
 
     private fun scoreSolutionProbability(sol: CameraSolution): Double {
@@ -1255,13 +1331,13 @@ object StarPlateSolver {
         }
         val set = LinkedHashSet<Double>()
         if (exifFov != null && exifFov in 20.0..125.0) {
-            set.add((exifFov * 1.12).coerceIn(21.0, 120.0))
             set.add(exifFov)
+            set.add((exifFov * 1.12).coerceIn(21.0, 120.0))
             set.add((exifFov * 0.88).coerceIn(21.0, 120.0))
         }
-        // Full descending sweep across ultra-wide -> main -> standard
-        set.addAll(listOf(108.0, 94.0, 80.0, 68.0, 56.0, 45.0, 35.0, 26.0))
-        return set.sortedDescending()
+        // Prioritize metadata and common phone lenses, retaining the full fallback.
+        set.addAll(listOf(56.0, 45.0, 68.0, 35.0, 80.0, 26.0, 94.0, 108.0))
+        return set.toList()
     }
 
     private fun buildTeleTrialFovs(
@@ -1282,7 +1358,7 @@ object StarPlateSolver {
         }
         // Full descending sweep across telephoto band
         set.addAll(listOf(22.0, 16.5, 12.0, 8.5))
-        return set.sortedDescending()
+        return set.toList()
     }
 
     private fun searchQuadTableAllTrials(

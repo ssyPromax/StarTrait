@@ -5,10 +5,11 @@ import java.io.InputStreamReader
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.atomic.AtomicReferenceArray
 import kotlin.math.*
 
 /**
- * High-speed Zero-Allocation Native Spatial Reader for the Tycho-2 Catalog (327,962 stars down to Vmag 10.0)
+ * Spatial reader for the Tycho-2 catalog down to Vmag 10.0.
  * + Stellarium/StarTools Chinese TYC Star Names (4,208 named stars)
  * + Exact Roman (1987) Official IAU 88-Constellation Boundary Precession Engine.
  */
@@ -28,6 +29,8 @@ object Tycho2Catalog {
         val constCode: String
     )
 
+    private class DecodedRow(val row: Int, val star: StarEntry)
+
     private class SpatialBinaryIndex(
         val raBins: Int,
         val decBins: Int,
@@ -35,7 +38,48 @@ object Tycho2Catalog {
         val constCodes: Array<String>,
         val cellOffsets: IntArray,
         val starBuffer: ByteBuffer
-    )
+    ) {
+        private val directions = AtomicReferenceArray<DoubleArray>(raBins * decBins)
+        private val hotRows = AtomicReferenceArray<DecodedRow>(8192)
+
+        // Only compute the bright prefix initially. A deeper query replaces it with
+        // the complete cell. Published arrays are immutable for concurrent solvers.
+        fun directionsFor(cell: Int, magLimit: Int): DoubleArray {
+            val start = cellOffsets[cell]
+            val end = cellOffsets[cell + 1]
+            val cached = directions.get(cell)
+            if (cached != null && (magLimit <= 620 || cached.size == (end - start) * 3)) {
+                return cached
+            }
+            var stop = end
+            if (magLimit <= 620) {
+                stop = start
+                while (stop < end && starBuffer.getShort(stop * 16 + 14) <= 620) stop++
+            }
+            val xyz = DoubleArray((stop - start) * 3)
+            var i = 0
+            for (row in start until stop) {
+                val ra = Math.toRadians(starBuffer.getFloat(row * 16).toDouble())
+                val dec = Math.toRadians(starBuffer.getFloat(row * 16 + 4).toDouble())
+                val cd = cos(dec)
+                xyz[i++] = cd * cos(ra)
+                xyz[i++] = cd * sin(ra)
+                xyz[i++] = sin(dec)
+            }
+            directions.compareAndSet(cell, cached, xyz)
+            return xyz
+        }
+
+        // Bound the number of retained objects even during a full sky search.
+        fun starAt(row: Int, magCenti: Int): StarEntry {
+            val slot = row and (hotRows.length() - 1)
+            val cached = hotRows.get(slot)
+            if (cached != null && cached.row == row) return cached.star
+            val star = decodeRow(this, row * 16, magCenti)
+            hotRows.set(slot, DecodedRow(row, star))
+            return star
+        }
+    }
 
     private val nameByPackedTyc: Map<Long, NameMeta> by lazy { loadNameTable() }
     private val romanSlices: List<RomanSlice> by lazy { loadRoman87Bounds() }
@@ -138,7 +182,11 @@ object Tycho2Catalog {
             min(180.0, (clampedRad / cosPole) + 6.0)
         }
 
-        val out = ArrayList<StarEntry>(min(maxResults, 1024))
+        if (maxResults == 0) return emptyList()
+        // Sort signed centimagnitude first and row second to match the original
+        // stable, brightness-first traversal, without decoding rejected rows.
+        var matches = LongArray(min(maxResults, 1024))
+        var count = 0
 
         for (db in db0..db1) {
             for (rb in 0 until idx.raBins) {
@@ -151,28 +199,28 @@ object Tycho2Catalog {
 
                 val cell = db * idx.raBins + rb
                 val start = idx.cellOffsets[cell]
-                val end = idx.cellOffsets[cell + 1]
-
-                for (row in start until end) {
-                    val bytePos = row * 16
-                    val magCenti = idx.starBuffer.getShort(bytePos + 14).toInt()
+                val xyz = idx.directionsFor(cell, maxMagCenti)
+                var i = 0
+                var row = start
+                while (i < xyz.size) {
+                    val magCenti = idx.starBuffer.getShort(row * 16 + 14).toInt()
                     if (magCenti > maxMagCenti) break // Cell is sorted brightest-first!
-
-                    val raDeg = idx.starBuffer.getFloat(bytePos).toDouble()
-                    val decDeg = idx.starBuffer.getFloat(bytePos + 4).toDouble()
-                    val raRad = Math.toRadians(raDeg)
-                    val decRad = Math.toRadians(decDeg)
-                    val cd = cos(decRad)
-                    val dot = center.x * (cd * cos(raRad)) + center.y * (cd * sin(raRad)) + center.z * sin(decRad)
-                    if (dot < minCos) continue
-
-                    out.add(decodeRow(idx, bytePos, magCenti))
+                    val dot = center.x * xyz[i] + center.y * xyz[i + 1] + center.z * xyz[i + 2]
+                    if (dot >= minCos) {
+                        if (count == matches.size) matches = matches.copyOf(count * 2)
+                        matches[count++] = (magCenti.toLong() shl 32) or row.toLong()
+                    }
+                    i += 3
+                    row++
                 }
             }
         }
 
-        out.sortBy { it.magnitude }
-        return if (out.size > maxResults) out.subList(0, maxResults) else out
+        matches.sort(0, count)
+        return List(min(count, maxResults)) { i ->
+            val key = matches[i]
+            idx.starAt(key.toInt(), (key shr 32).toInt())
+        }
     }
 
     private fun packTycKey(t1: Int, t2: Int, t3: Int): Long {
