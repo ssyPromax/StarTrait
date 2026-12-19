@@ -32,7 +32,7 @@
     </td>
     <td align=center>
       <a href=https://github.com/google-antigravity>
-        <img src=https://avatars.githubusercontent.com/u/242056456?v=4&s=80 width=64 height=64 alt=Antigravity /><br />
+        <img src=https://avatars.githubusercontent.com/u/358880572?v=4&s=80 width=64 height=64 alt=Antigravity /><br />
         <sub><b>Antigravity</b></sub>
       </a>
     </td>
