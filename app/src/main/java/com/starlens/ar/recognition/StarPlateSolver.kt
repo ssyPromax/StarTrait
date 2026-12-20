@@ -111,6 +111,34 @@ data class PhotoConstellationOverlay(
     val matchedStarCount: Int
 )
 
+/** Resolve each visible stick-figure vertex once, in sky coordinates rather than image pixels. */
+internal class PhotoLineAnchors(
+    private val catalog: List<StarEntry>,
+    identified: List<IdentifiedPhotoStar>
+) {
+    private val observedById = identified.associateBy { it.star.id }
+    private val anchors = HashMap<Vec3, Pair<Float, Float>>()
+
+    // The rounded Stellarium vertices differ from the bundled Tycho positions by up to 33.4 arcsec.
+    private val minDot = cos(Math.toRadians(0.01))
+
+    fun resolve(direction: Vec3, projected: Pair<Float, Float>): Pair<Float, Float> =
+        anchors.getOrPut(direction) {
+            // Search the full cone first so an undetected vertex doesn't snap to a nearby detection.
+            var bestDot = minDot
+            var closest: StarEntry? = null
+            for (star in catalog) {
+                val dot = star.j2000Vec.dot(direction)
+                if (dot > bestDot) {
+                    bestDot = dot
+                    closest = star
+                }
+            }
+            val match = closest?.let { observedById[it.id] }
+            if (match != null) match.normX to match.normY else projected
+        }
+}
+
 data class SolveProgress(
     val fraction: Float,
     val currentStageLabel: String,
@@ -2033,6 +2061,7 @@ object StarPlateSolver {
 
         val matchedCountByConst = identified.groupingBy { it.constellation.id }.eachCount()
         val overlays = ArrayList<PhotoConstellationOverlay>()
+        val anchors = PhotoLineAnchors(coneStars, identified)
 
         for (constellation in StarCatalog.constellations) {
             val matchedCnt = matchedCountByConst[constellation.id] ?: 0
@@ -2055,9 +2084,11 @@ object StarPlateSolver {
                     n2.first in -0.35f..1.35f && n2.second in -0.35f..1.35f
 
                 if ((p1Inside || p2Inside) && bothReasonable) {
-                    segments.add(n1 to n2)
-                    if (n1.first in 0f..1f && n1.second in 0f..1f) { sumX += n1.first; sumY += n1.second; cntPts++ }
-                    if (n2.first in 0f..1f && n2.second in 0f..1f) { sumX += n2.first; sumY += n2.second; cntPts++ }
+                    val a = if (p1Inside) anchors.resolve(v1, n1) else n1
+                    val b = if (p2Inside) anchors.resolve(v2, n2) else n2
+                    segments.add(a to b)
+                    if (a.first in 0f..1f && a.second in 0f..1f) { sumX += a.first; sumY += a.second; cntPts++ }
+                    if (b.first in 0f..1f && b.second in 0f..1f) { sumX += b.first; sumY += b.second; cntPts++ }
                 }
             }
 

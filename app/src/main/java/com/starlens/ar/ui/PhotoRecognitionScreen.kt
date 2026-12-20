@@ -1,9 +1,6 @@
 package com.starlens.ar.ui
 
 import android.graphics.Bitmap
-import android.graphics.Paint
-import android.graphics.RectF
-import android.graphics.Typeface
 import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -33,15 +30,16 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -80,14 +78,9 @@ fun PhotoRecognitionScreen(
     var customSliderPos by remember { mutableFloatStateOf(FovRangeOption.fovToSliderPosition(model.customFovDeg)) }
     val customFovDeg = FovRangeOption.sliderPositionToFov(customSliderPos)
 
-    var showConstellationLines by remember { mutableStateOf(true) }
-    var showStarLabels by remember { mutableStateOf(true) }
-    var showAllStarRings by remember { mutableStateOf(true) }
-    var showFieldDots by remember { mutableStateOf(false) }
-
-    var highlightedStarId by remember(state.requestId) { mutableStateOf<String?>(null) }
+    var options by remember(state.requestId) { mutableStateOf(PhotoOverlayOptions()) }
+    val selectedConstellationFilter = options.highlightedConstellationId
     var isSavingImage by remember { mutableStateOf(false) }
-    var selectedConstellationFilter by remember(state.requestId) { mutableStateOf<String?>(null) } // null = All constellations
 
     val colors = MaterialTheme.colorScheme
     val accentColor = colors.primary
@@ -265,8 +258,8 @@ fun PhotoRecognitionScreen(
                     }
 
                     val isCustom = selectedFovPresetId == "custom"
-                    val options = FovRangeOption.presets + FovRangeOption.custom(customFovDeg)
-                    options.chunked(3).forEach { row ->
+                    val fovOptions = FovRangeOption.presets + FovRangeOption.custom(customFovDeg)
+                    fovOptions.chunked(3).forEach { row ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -447,38 +440,18 @@ fun PhotoRecognitionScreen(
                 ZoomableAnnotatedStarPhotoCard(
                     bitmap = bmp,
                     result = res,
-                    showConstellationLines = showConstellationLines,
-                    showStarLabels = showStarLabels,
-                    showAllStarRings = showAllStarRings,
-                    showFieldDots = showFieldDots,
-                    highlightedStarId = highlightedStarId,
-                    highlightedConstellationId = selectedConstellationFilter,
-                    accentColor = accentColor,
-                    goldColor = goldColor,
-                    surfaceBg = surfaceBg,
-                    onToggleLines = { showConstellationLines = !showConstellationLines },
-                    onToggleLabels = { showStarLabels = !showStarLabels },
-                    onToggleAllRings = { showAllStarRings = !showAllStarRings },
-                    onToggleFieldDots = { showFieldDots = !showFieldDots },
+                    options = options,
+                    onOptionsChange = { options = it },
+                    onSelectStar = { id -> options = options.toggleStar(id) },
                     isSavingImage = isSavingImage,
-                    onSaveAnnotatedImage = {
+                    onSaveAnnotatedImage = { overlay ->
                         if (!isSavingImage) {
+                            isSavingImage = true
                             scope.launch {
-                                isSavingImage = true
-                                val opts = ExportOverlayOptions(
-                                    showConstellationLines = showConstellationLines,
-                                    showStarLabels = showStarLabels,
-                                    showAllStarRings = showAllStarRings,
-                                    showFieldDots = showFieldDots,
-                                    highlightedStarId = highlightedStarId,
-                                    highlightedConstellationId = selectedConstellationFilter,
-                                    accentColorArgb = accentColor.toArgb(),
-                                    goldColorArgb = goldColor.toArgb()
-                                )
                                 runCatching {
-                                    AnnotatedStarImageExporter.saveAnnotatedImageToGallery(context, bmp, res, opts)
+                                    AnnotatedStarImageExporter.saveAnnotatedImageToGallery(context, bmp, res, overlay)
                                 }.onSuccess { saved ->
-                                    val msg = if (res.isSolved && showStarLabels) {
+                                    val msg = if (saved.labeledStarCount > 0) {
                                         "已保存至相册 (${saved.displayPath})，共标注 ${saved.labeledStarCount} 颗恒星"
                                     } else {
                                         "已保存至相册：${saved.displayPath}"
@@ -490,9 +463,6 @@ fun PhotoRecognitionScreen(
                                 isSavingImage = false
                             }
                         }
-                    },
-                    onSelectStar = { starId ->
-                        highlightedStarId = if (highlightedStarId == starId) null else starId
                     }
                 )
             }
@@ -572,7 +542,7 @@ fun PhotoRecognitionScreen(
                                             color = if (isAll) goldColor.copy(alpha = 0.25f) else accentColor.copy(alpha = 0.10f),
                                             shape = RoundedCornerShape(10.dp),
                                             border = BorderStroke(1.dp, if (isAll) goldColor else accentColor.copy(alpha = 0.35f)),
-                                            modifier = Modifier.clickable { selectedConstellationFilter = null }
+                                            modifier = Modifier.clickable { options = options.copy(highlightedConstellationId = null) }
                                         ) {
                                             Text(
                                                 text = "全部星座 (${res.identifiedStars.size}颗)",
@@ -590,7 +560,7 @@ fun PhotoRecognitionScreen(
                                             shape = RoundedCornerShape(10.dp),
                                             border = BorderStroke(1.dp, if (isSelected) goldColor else accentColor.copy(alpha = 0.45f)),
                                             modifier = Modifier.clickable {
-                                                selectedConstellationFilter = if (isSelected) null else constellation.id
+                                                options = options.copy(highlightedConstellationId = if (isSelected) null else constellation.id)
                                             }
                                         ) {
                                             Text(
@@ -617,28 +587,40 @@ fun PhotoRecognitionScreen(
                         "$cname (${filteredStarList.size})"
                     } ?: "识别恒星 (${filteredStarList.size})"
 
-                    Text(
-                        text = filterTitle,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = colors.onSurface
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = filterTitle,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = colors.onSurface,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (options.selectedStarIds.isEmpty()) {
+                            Text("可多选标注", color = colors.onSurfaceVariant, fontSize = 12.sp)
+                        } else {
+                            Text("已选 ${options.selectedStarIds.size} 颗", color = goldColor, fontSize = 12.sp)
+                            TextButton(onClick = { options = options.copy(selectedStarIds = emptySet()) }) {
+                                Text("清空")
+                            }
+                        }
+                    }
                 }
 
                 items(filteredStarList, key = { it.star.id }) { item ->
-                    val isSelected = highlightedStarId == item.star.id
+                    val isSelected = item.star.id in options.selectedStarIds
                     Surface(
+                        checked = isSelected,
+                        onCheckedChange = { options = options.toggleStar(item.star.id) },
                         color = if (isSelected) colors.secondaryContainer else surfaceBg,
                         shape = RoundedCornerShape(14.dp),
                         border = BorderStroke(
                             1.dp,
                             if (isSelected) goldColor else colors.outlineVariant
                         ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable {
-                                highlightedStarId = if (isSelected) null else item.star.id
-                            }
+                        modifier = Modifier.fillMaxWidth()
                     ) {
                         Row(
                             modifier = Modifier
@@ -651,11 +633,11 @@ fun PhotoRecognitionScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 modifier = Modifier.weight(1f)
                             ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(11.dp)
-                                        .clip(CircleShape)
-                                        .background(if (nightRedMode) goldColor else item.star.displayColor)
+                                Icon(
+                                    imageVector = if (isSelected) Icons.Default.CheckCircle else Icons.Default.RadioButtonUnchecked,
+                                    contentDescription = null,
+                                    tint = if (isSelected || nightRedMode) goldColor else item.star.displayColor,
+                                    modifier = Modifier.size(19.dp)
                                 )
                                 Spacer(Modifier.width(10.dp))
                                 Column {
@@ -727,7 +709,7 @@ fun PhotoRecognitionScreen(
                                 color = accentColor
                             )
                             Text(
-                                text = "按星图估算的位置分布：$summaryText。部分星点可能是噪声，可打开「未匹配星点」查看。",
+                                text = "按星图估算的位置分布：$summaryText。部分星点可能是噪声。",
                                 fontSize = 12.sp,
                                 color = colors.onSurfaceVariant,
                                 lineHeight = 17.sp
@@ -765,32 +747,21 @@ private fun ConstellationPreview(modifier: Modifier) {
     }
 }
 
-/**
- * Interactive 1x~6x Pinch-Zoomable Star-Photo Viewer with Smart Label Collision Avoidance!
- * As user zooms in, fainter stars dynamically reveal non-overlapping labels so even 100+ star photos remain crystal clear.
- */
 @Composable
 private fun ZoomableAnnotatedStarPhotoCard(
     bitmap: Bitmap,
     result: PhotoSolveResult,
-    showConstellationLines: Boolean,
-    showStarLabels: Boolean,
-    showAllStarRings: Boolean,
-    showFieldDots: Boolean,
-    highlightedStarId: String?,
-    highlightedConstellationId: String?,
-    accentColor: Color,
-    goldColor: Color,
-    surfaceBg: Color,
-    onToggleLines: () -> Unit,
-    onToggleLabels: () -> Unit,
-    onToggleAllRings: () -> Unit,
-    onToggleFieldDots: () -> Unit,
+    options: PhotoOverlayOptions,
+    onOptionsChange: (PhotoOverlayOptions) -> Unit,
+    onSelectStar: (String) -> Unit,
     isSavingImage: Boolean,
-    onSaveAnnotatedImage: () -> Unit,
-    onSelectStar: (String) -> Unit
+    onSaveAnnotatedImage: (PhotoOverlayRenderer) -> Unit
 ) {
     val colors = MaterialTheme.colorScheme
+    val accentColor = colors.primary
+    val goldColor = colors.secondary
+    val surfaceBg = colors.surfaceContainer
+    val selectStar by rememberUpdatedState(onSelectStar)
     val imageBitmap = remember(bitmap) { bitmap.asImageBitmap() }
     val aspectRatio = remember(bitmap) {
         (bitmap.width.toFloat() / bitmap.height.toFloat()).coerceIn(0.55f, 1.85f)
@@ -799,29 +770,9 @@ private fun ZoomableAnnotatedStarPhotoCard(
     var zoomScale by remember(bitmap) { mutableFloatStateOf(1f) }
     var panOffset by remember(bitmap) { mutableStateOf(Offset.Zero) }
 
-    val orderedStars = remember(result, highlightedStarId) {
-        result.identifiedStars.sortedWith(
-            compareByDescending<IdentifiedPhotoStar> { it.star.id == highlightedStarId }
-                .thenByDescending { it.star.hasTraditionalChineseName && it.star.magnitude <= 4.5f }
-                .thenBy { it.star.magnitude }
-        )
-    }
-    val starTextPaint = remember {
-        Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = android.graphics.Color.WHITE
-            textSize = 24f
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            setShadowLayer(7f, 0f, 1.5f, android.graphics.Color.BLACK)
-        }
-    }
-    val constTextPaint = remember(goldColor) {
-        Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = goldColor.toArgb()
-            textSize = 31f
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            textAlign = Paint.Align.CENTER
-            setShadowLayer(9f, 0f, 2f, android.graphics.Color.BLACK)
-        }
+    val plan = remember(result, options) { PhotoOverlayPlan(result, options) }
+    val overlay = remember(plan, accentColor, goldColor, colors.onSurface) {
+        PhotoOverlayRenderer(plan, accentColor.toArgb(), goldColor.toArgb(), colors.onSurface.toArgb())
     }
 
     Surface(
@@ -831,61 +782,39 @@ private fun ZoomableAnnotatedStarPhotoCard(
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            // Top Overlay Filter Pills + Fixed Download/Save Button
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                OverlayToggle("星座连线", options.showConstellationLines) {
+                    onOptionsChange(options.copy(showConstellationLines = it))
+                }
+                OverlayToggle("星名标注", options.showStarLabels) {
+                    onOptionsChange(options.copy(showStarLabels = it))
+                }
+                OverlayToggle("全部星圈", options.showAllStarRings) {
+                    onOptionsChange(options.copy(showAllStarRings = it))
+                }
+            }
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                LazyRow(
-                    modifier = Modifier.weight(1f),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    item { FilterPill("星座连线", showConstellationLines, accentColor, onToggleLines) }
-                    item { FilterPill("星名标注", showStarLabels, accentColor, onToggleLabels) }
-                    item { FilterPill("全部星圈(${result.identifiedStars.size})", showAllStarRings, accentColor, onToggleAllRings) }
-                    item { FilterPill("未匹配星点", showFieldDots, accentColor, onToggleFieldDots) }
-                    if (zoomScale > 1.05f) {
-                        item {
-                            FilterPill(
-                                label = "复位 ${"%.1fx".format(zoomScale)}",
-                                active = true,
-                                accent = goldColor,
-                                onClick = {
-                                    zoomScale = 1f
-                                    panOffset = Offset.Zero
-                                }
-                            )
-                        }
+                Text("显示密度", fontSize = 13.sp, color = colors.onSurfaceVariant)
+                Slider(
+                    value = options.activeDensity,
+                    onValueChange = { onOptionsChange(options.withDensity(it)) },
+                    enabled = result.identifiedStars.isNotEmpty(),
+                    modifier = Modifier.weight(1f).semantics {
+                        contentDescription = "星名显示密度"
+                        stateDescription = "自动标注 ${plan.automaticCount} 颗"
                     }
-                }
-
-                Surface(
-                    color = goldColor.copy(alpha = if (isSavingImage) 0.12f else 0.22f),
-                    shape = CircleShape,
-                    border = BorderStroke(1.dp, goldColor.copy(alpha = 0.85f)),
-                    modifier = Modifier.clickable(enabled = !isSavingImage, onClick = onSaveAnnotatedImage)
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Download,
-                            contentDescription = "保存图片",
-                            tint = goldColor,
-                            modifier = Modifier.size(14.dp)
-                        )
-                        Text(
-                            text = if (isSavingImage) "保存中" else "保存",
-                            fontSize = 11.sp,
-                            color = goldColor,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                }
+                )
+                Text(
+                    text = "${plan.automaticCount} 颗",
+                    color = accentColor,
+                    fontSize = 12.sp,
+                    textAlign = TextAlign.End,
+                    modifier = Modifier.widthIn(min = 44.dp)
+                )
             }
 
             // Zoomable Viewport Box
@@ -954,7 +883,7 @@ private fun ZoomableAnnotatedStarPhotoCard(
                                     }
                                 }
                                 if (bestId != null) {
-                                    onSelectStar(bestId)
+                                    selectStar(bestId)
                                 }
                             }
                         )
@@ -975,209 +904,70 @@ private fun ZoomableAnnotatedStarPhotoCard(
                         }
                 )
 
-                // Screen-space precision vector overlay (draws crisp 1px rings & non-overlapping text at ANY zoom level!)
                 Canvas(modifier = Modifier.fillMaxSize()) {
-                    if (!result.isSolved) return@Canvas
-
-                    val w = size.width
-                    val h = size.height
-                    val cx = w * 0.5f
-                    val cy = h * 0.5f
-
-                    fun toScreen(normX: Float, normY: Float): Offset {
-                        val ix = normX * w
-                        val iy = normY * h
-                        return Offset(
-                            x = (ix - cx) * zoomScale + cx + panOffset.x,
-                            y = (iy - cy) * zoomScale + cy + panOffset.y
+                    if (result.isSolved) {
+                        overlay.draw(
+                            drawContext.canvas.nativeCanvas, size.width, size.height,
+                            0.46.dp.toPx(), zoomScale, panOffset.x, panOffset.y
                         )
-                    }
-
-                    val occupiedRects = ArrayList<RectF>(96)
-
-                    // 1. Draw Constellation Stick-Figure Lines & Constellation Labels
-                    if (showConstellationLines) {
-                        for (overlay in result.constellationOverlays) {
-                            val isConstActive = highlightedConstellationId == null ||
-                                highlightedConstellationId == overlay.constellation.id
-                            val alphaMul = if (isConstActive) 1f else 0.28f
-                            val lineCol = if (highlightedConstellationId == overlay.constellation.id) goldColor else accentColor
-
-                            for ((a, b) in overlay.segments) {
-                                val p1 = toScreen(a.first, a.second)
-                                val p2 = toScreen(b.first, b.second)
-                                drawLine(
-                                    color = lineCol.copy(alpha = 0.22f * alphaMul),
-                                    start = p1,
-                                    end = p2,
-                                    strokeWidth = 4.5.dp.toPx(),
-                                    cap = StrokeCap.Round
-                                )
-                                drawLine(
-                                    color = lineCol.copy(alpha = 0.85f * alphaMul),
-                                    start = p1,
-                                    end = p2,
-                                    strokeWidth = 1.6.dp.toPx(),
-                                    cap = StrokeCap.Round
-                                )
-                            }
-
-                            val lblPos = toScreen(overlay.labelNormX, overlay.labelNormY)
-                            if (lblPos.x in 10f..(w - 10f) && lblPos.y in 24f..(h - 10f) && isConstActive) {
-                                val title = "【${overlay.constellation.nameZh}】"
-                                constTextPaint.color = goldColor.copy(alpha = 0.95f).toArgb()
-                                val tw = constTextPaint.measureText(title)
-                                val ty = lblPos.y - 12.dp.toPx()
-                                val rect = RectF(lblPos.x - tw * 0.5f - 4f, ty - 30f, lblPos.x + tw * 0.5f + 4f, ty + 6f)
-                                occupiedRects.add(rect)
-                                drawContext.canvas.nativeCanvas.drawText(title, lblPos.x, ty, constTextPaint)
-                            }
-                        }
-                    }
-
-                    // 2. Optional unmatched detections
-                    if (showFieldDots) {
-                        for (fs in result.fieldStars) {
-                            val pos = toScreen(fs.normX, fs.normY)
-                            if (pos.x !in -10f..(w + 10f) || pos.y !in -10f..(h + 10f)) continue
-                            drawCircle(
-                                color = accentColor.copy(alpha = 0.55f),
-                                radius = 4.dp.toPx(),
-                                center = pos,
-                                style = Stroke(width = 1.dp.toPx())
-                            )
-                        }
-                    }
-
-                    // 3. Draw Identified Stars (Selected -> Named Bright -> Faint Tycho-2 so Smart Label Placement prioritizes named stars!)
-
-                    // Progressive magnitude depth for labels as user zooms in (revealing TYC codes at high zoom!)
-                    val labelMagCutoff = when {
-                        zoomScale >= 4.2f -> 9.8f
-                        zoomScale >= 2.8f -> 7.6f
-                        zoomScale >= 1.8f -> 5.8f
-                        zoomScale >= 1.3f -> 4.7f
-                        else -> 3.9f
-                    }
-
-                    for (item in orderedStars) {
-                        val isConstMatch = highlightedConstellationId == null ||
-                            highlightedConstellationId == item.constellation.id
-                        val isHighlighted = item.star.id == highlightedStarId
-
-                        if (!showAllStarRings && item.star.magnitude > 4.5f && !isHighlighted) continue
-
-                        val pos = toScreen(item.normX, item.normY)
-                        if (pos.x !in -24f..(w + 24f) || pos.y !in -24f..(h + 24f)) continue
-
-                        val ringRadius = when {
-                            isHighlighted -> 13.dp.toPx()
-                            item.star.magnitude <= 2.2f -> 9.dp.toPx()
-                            item.star.magnitude <= 4.0f -> 6.8.dp.toPx()
-                            item.star.magnitude <= 6.2f -> 5.0.dp.toPx()
-                            else -> 3.8.dp.toPx()
-                        }
-                        val ringAlpha = when {
-                            isHighlighted -> 1f
-                            !isConstMatch -> 0.25f
-                            item.star.magnitude <= 4.0f -> 0.92f
-                            item.star.magnitude <= 6.5f -> 0.70f
-                            else -> 0.48f
-                        }
-                        val ringCol = if (isHighlighted) goldColor else accentColor.copy(alpha = ringAlpha)
-
-                        drawCircle(
-                            color = ringCol,
-                            radius = ringRadius,
-                            center = pos,
-                            style = Stroke(width = if (isHighlighted) 2.5.dp.toPx() else 1.3.dp.toPx())
-                        )
-
-                        occupiedRects.add(
-                            RectF(pos.x - ringRadius, pos.y - ringRadius, pos.x + ringRadius, pos.y + ringRadius)
-                        )
-
-                        // At 1x~2.5x zoom, label traditional named stars; at >=2.8x zoom or highlighted, also label pure TYC deep-sky stars!
-                        val allowPureTycLabel = zoomScale >= 2.8f || isHighlighted
-                        val eligibleForLabel = isHighlighted || (
-                            showStarLabels &&
-                            isConstMatch &&
-                            item.star.magnitude <= labelMagCutoff &&
-                            (item.star.hasTraditionalChineseName || allowPureTycLabel)
-                        )
-                        if (!eligibleForLabel) continue
-
-                        val cleanStarName = item.star.nameZh.substringBefore("(")
-                        val labelText = if (zoomScale >= 2.2f || isHighlighted || item.star.magnitude <= 2.6f) {
-                            "$cleanStarName(${item.constellation.nameZh})"
-                        } else {
-                            cleanStarName
-                        }
-
-                        starTextPaint.color = if (isHighlighted) goldColor.toArgb() else colors.onSurface.toArgb()
-                        starTextPaint.textSize = if (isHighlighted) 28f else 22f
-                        starTextPaint.textAlign = Paint.Align.LEFT
-
-                        val textW = starTextPaint.measureText(labelText)
-                        val textH = 23f
-                        val pad = ringRadius + 5.dp.toPx()
-
-                        // Try 4 candidate label slots around the star: Right, Left, Top, Bottom
-                        val candidates = arrayOf(
-                            Offset(pos.x + pad, pos.y + textH * 0.32f),
-                            Offset(pos.x - pad - textW, pos.y + textH * 0.32f),
-                            Offset(pos.x - textW * 0.5f, pos.y - pad - 4f),
-                            Offset(pos.x - textW * 0.5f, pos.y + pad + textH)
-                        )
-
-                        var chosen: Offset? = null
-                        var chosenRect: RectF? = null
-                        for (cand in candidates) {
-                            val r = RectF(cand.x - 3f, cand.y - textH, cand.x + textW + 3f, cand.y + 4f)
-                            if (r.left < 4f || r.right > w - 4f || r.top < 4f || r.bottom > h - 4f) continue
-                            if (isHighlighted) {
-                                chosen = cand
-                                chosenRect = r
-                                break
-                            }
-                            var overlaps = false
-                            for (occ in occupiedRects) {
-                                if (RectF.intersects(r, occ)) {
-                                    overlaps = true
-                                    break
-                                }
-                            }
-                            if (!overlaps) {
-                                chosen = cand
-                                chosenRect = r
-                                break
-                            }
-                        }
-
-                        if (chosen != null && chosenRect != null) {
-                            occupiedRects.add(chosenRect)
-                            drawContext.canvas.nativeCanvas.drawText(labelText, chosen.x, chosen.y, starTextPaint)
-                        }
                     }
                 }
-
-                // Subtle bottom-right zoom & gesture hint badge
-                Surface(
-                    color = colors.surfaceContainerLowest.copy(alpha = 0.82f),
-                    shape = RoundedCornerShape(8.dp),
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(8.dp)
-                ) {
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (zoomScale > 1.05f) {
+                    TextButton(onClick = {
+                        zoomScale = 1f
+                        panOffset = Offset.Zero
+                    }) {
+                        Text("复位 ${"%.1f".format(zoomScale)}×")
+                    }
+                } else {
                     Text(
-                        text = if (zoomScale > 1.05f) "${"%.1fx".format(zoomScale)} · 拖动浏览密集星群" else "双指放大 / 双击查看全部密集星名",
+                        text = if (options.selectedStarIds.isEmpty()) "点选恒星可多选 · 双指缩放"
+                        else "已选 ${options.selectedStarIds.size} 颗 · 再点可取消",
                         color = colors.onSurfaceVariant,
-                        fontSize = 10.sp,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(start = 4.dp).weight(1f)
                     )
+                }
+                if (zoomScale > 1.05f) Spacer(Modifier.weight(1f))
+                FilledTonalButton(
+                    enabled = !isSavingImage,
+                    onClick = { onSaveAnnotatedImage(overlay) },
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
+                ) {
+                    Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(if (isSavingImage) "保存中" else "保存图片", fontSize = 13.sp)
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun RowScope.OverlayToggle(label: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        checked = checked,
+        onCheckedChange = onCheckedChange,
+        modifier = Modifier.weight(1f),
+        shape = RoundedCornerShape(12.dp),
+        color = if (checked) colors.primaryContainer else colors.surfaceContainerLow,
+        border = BorderStroke(1.dp, if (checked) colors.primary else colors.outlineVariant)
+    ) {
+        Text(
+            label,
+            fontSize = 13.sp,
+            fontWeight = if (checked) FontWeight.Bold else FontWeight.Medium,
+            textAlign = TextAlign.Center,
+            color = if (checked) colors.onPrimaryContainer else colors.onSurfaceVariant,
+            modifier = Modifier.padding(vertical = 10.dp)
+        )
     }
 }
 

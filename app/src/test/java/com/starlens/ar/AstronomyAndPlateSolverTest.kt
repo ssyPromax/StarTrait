@@ -5,6 +5,8 @@ import com.starlens.ar.astronomy.StarCatalog
 import com.starlens.ar.astronomy.Tycho2Catalog
 import com.starlens.ar.astronomy.Vec3
 import com.starlens.ar.recognition.FovRangeOption
+import com.starlens.ar.recognition.IdentifiedPhotoStar
+import com.starlens.ar.recognition.PhotoLineAnchors
 import com.starlens.ar.recognition.SampleStarPhotoGenerator
 import com.starlens.ar.recognition.StarPlateSolver
 import com.starlens.ar.update.GitHubAutoUpdater
@@ -163,6 +165,20 @@ class AstronomyAndPlateSolverTest {
     }
 
     @Test
+    fun constellationVertex_keepsProjectionWhenItsCatalogStarIsMissing() {
+        val target = StarCatalog.starByHip.getValue(49669)
+        val neighbor = target.copy(id = "neighbor", decDeg = target.decDeg + 0.002)
+        val observed = IdentifiedPhotoStar(
+            neighbor, StarCatalog.constellationById.getValue("LEO"), 0.31f, 0.76f, null, 0.2f
+        )
+        val anchors = PhotoLineAnchors(listOf(neighbor, target), listOf(observed))
+        val projected = 0.3f to 0.75f
+        assertEquals(projected, anchors.resolve(target.j2000Vec, projected))
+        assertEquals(projected, anchors.resolve(Vec3.fromRaDec(target.raHours, target.decDeg + 0.02), projected))
+        assertEquals(observed.normX to observed.normY, anchors.resolve(neighbor.j2000Vec, projected))
+    }
+
+    @Test
     fun blindPlateSolver_identifiesSpecificStarsUnderArbitraryRotation() {
         val leoPreset = SampleStarPhotoGenerator.SamplePreset(
             id = "leo_rotated_test", title = "Leo", subtitle = "",
@@ -187,6 +203,10 @@ class AstronomyAndPlateSolverTest {
         val antares = scoResult.identifiedStars.find { it.star.hipId == 80763 }
         assertNotNull("Must identify Antares (心宿二)", antares)
         assertEquals("天蝎座", antares?.constellation?.nameZh)
+        val center = antares!!.normX to antares.normY
+        val scorpio = scoResult.constellationOverlays.single { it.constellation.id == "SCO" }
+        // In constellations_88.tsv, Antares joins the tail and three branches of the head.
+        assertEquals(4, scorpio.segments.count { it.first == center || it.second == center })
     }
 
     private fun readDesktopImageArgb(file: File): Triple<Int, Int, IntArray> {
