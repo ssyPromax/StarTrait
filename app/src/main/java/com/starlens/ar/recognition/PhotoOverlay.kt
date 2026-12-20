@@ -1,6 +1,7 @@
 package com.starlens.ar.recognition
 
 import kotlin.math.hypot
+import kotlin.math.pow
 import kotlin.math.roundToInt
 
 /** The slider controls automatic labels only. Manual selections survive filters and label toggles. */
@@ -23,9 +24,12 @@ internal data class PhotoOverlayOptions(
         selectedStarIds = if (id in selectedStarIds) selectedStarIds - id else selectedStarIds + id
     )
 
-    fun automaticLabelCount(total: Int): Int =
-        if (activeDensity <= 0f || total == 0) 0
-        else (activeDensity * total).roundToInt().coerceIn(1, total)
+    fun automaticLabelCount(total: Int): Int {
+        if (activeDensity <= 0f || total <= 0) return 0
+        // Each quarter of slider travel adds twice as many names as the previous quarter.
+        val fraction = (16.0.pow(activeDensity.toDouble()) - 1.0) / 15.0
+        return (fraction * total).roundToInt().coerceIn(1, total)
+    }
 
     fun matches(constellationId: String) =
         highlightedConstellationId == null || highlightedConstellationId == constellationId

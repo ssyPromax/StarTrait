@@ -47,10 +47,10 @@ internal class PhotoOverlayRenderer(
                         plan.rings.getValue(a).radius * unit, plan.rings.getValue(b).radius * unit
                     ) ?: continue
                     stroke.alpha = if (active) 45 else 12
-                    stroke.strokeWidth = 7f * unit
+                    stroke.strokeWidth = 4.5f * unit
                     canvas.drawLine(line.x1, line.y1, line.x2, line.y2, stroke)
                     stroke.alpha = if (active) 215 else 60
-                    stroke.strokeWidth = 2.4f * unit
+                    stroke.strokeWidth = 1.6f * unit
                     canvas.drawLine(line.x1, line.y1, line.x2, line.y2, stroke)
                 }
             }
@@ -89,7 +89,7 @@ internal class PhotoOverlayRenderer(
                 val sx = x(overlay.labelNormX)
                 val sy = y(overlay.labelNormY)
                 if (sx !in 0f..width || sy !in 0f..height) continue
-                layout.place("【${overlay.constellation.nameZh}】", sx, sy, 10f, 26f, gold)
+                layout.place("【${overlay.constellation.nameZh}】", sx, sy, 10f, 26f, accent)
             }
         }
 

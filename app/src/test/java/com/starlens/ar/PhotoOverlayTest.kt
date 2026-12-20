@@ -53,13 +53,36 @@ class PhotoOverlayTest {
         assertTrue(circles.labels.isEmpty())
     }
 
+    @Test fun equalSliderStepsDoubleTheNumberOfNewLabels() {
+        val counts = listOf(0f, 0.25f, 0.5f, 0.75f, 1f).map {
+            off.withDensity(it).automaticLabelCount(150)
+        }
+        assertEquals(listOf(0, 10, 30, 70, 150), counts)
+    }
+
+    @Test fun togglingLabelsRestoresTheSliderPositionAndCount() {
+        val hidden = off.withDensity(0.5f).copy(showStarLabels = false)
+        assertEquals(0f, hidden.activeDensity, 0f)
+        assertEquals(0, hidden.automaticLabelCount(150))
+        val restored = hidden.copy(showStarLabels = true)
+        assertEquals(0.5f, restored.activeDensity, 0f)
+        assertEquals(30, restored.automaticLabelCount(150))
+    }
+
+    @Test fun positiveDensityShowsAtLeastOneLabelWhenStarsAreAvailable() {
+        val low = off.withDensity(0.01f)
+        assertEquals(0, low.automaticLabelCount(0))
+        assertEquals(1, low.automaticLabelCount(1))
+        assertEquals(1, low.automaticLabelCount(4))
+    }
+
     @Test fun densityRevealsNamesByMagnitudeThenIdIncludingTychoWithoutRings() {
         val ordered = listOf(a, b, c, d)
-        for (count in 1..ordered.size) {
-            val options = off.withDensity(count / 4f)
+        for ((index, position) in listOf(0.5f, 0.75f, 0.9f, 1f).withIndex()) {
+            val options = off.withDensity(position)
             assertTrue(options.showStarLabels)
             val plan = PhotoOverlayPlan(result, options)
-            assertEquals(ordered.take(count), plan.labels)
+            assertEquals(ordered.take(index + 1), plan.labels)
             assertTrue(plan.rings.isEmpty())
         }
         val zero = off.withDensity(1f).withDensity(0f)
@@ -84,10 +107,10 @@ class PhotoOverlayTest {
     }
 
     @Test fun manualLabelsAreFirstAndAppearOnceEvenWhenIncludedInAutomaticLabels() {
-        val selected = off.toggleStar("d").withDensity(0.5f)
+        val selected = off.toggleStar("d").withDensity(0.75f)
         assertEquals(listOf(d, a, b), PhotoOverlayPlan(result, selected).labels)
         assertEquals(listOf(d, a, b, c), PhotoOverlayPlan(result, selected.withDensity(1f)).labels)
-        val bright = off.toggleStar("b").withDensity(0.5f)
+        val bright = off.toggleStar("b").withDensity(0.75f)
         assertEquals(listOf(b, a), PhotoOverlayPlan(result, bright).labels)
     }
 
@@ -103,7 +126,7 @@ class PhotoOverlayTest {
 
     @Test fun densityUsesTheFilteredStarCountAndKeepsOtherSelections() {
         val filtered = off.copy(highlightedConstellationId = second.id).toggleStar("b")
-        assertEquals(listOf(b, c), PhotoOverlayPlan(result, filtered.withDensity(0.5f)).labels)
+        assertEquals(listOf(b, c), PhotoOverlayPlan(result, filtered.withDensity(0.75f)).labels)
         assertEquals(listOf(b, c, d), PhotoOverlayPlan(result, filtered.withDensity(1f)).labels)
     }
 
