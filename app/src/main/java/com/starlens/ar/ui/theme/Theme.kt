@@ -5,37 +5,39 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 
-val CosmosDeep = Color(0xFF050914)
-val CosmosSurface = Color(0xFF0D162C)
-val CosmosCardGlass = Color(0xCC0B1328)
-val StarCyan = Color(0xFF64D2FF)
-val StarBlue = Color(0xFF5E9EFF)
-val StarGold = Color(0xFFFFD573)
-val NightRedPrimary = Color(0xFFFF5252)
-val NightRedSurface = Color(0xCC1C0508)
-
-private val StarDarkColorScheme = darkColorScheme(
-    primary = StarCyan,
-    secondary = StarGold,
-    tertiary = StarBlue,
-    background = CosmosDeep,
-    surface = CosmosSurface,
-    onPrimary = Color(0xFF001F2A),
-    onSecondary = Color(0xFF261900),
-    onBackground = Color(0xFFEAF1FF),
-    onSurface = Color(0xFFEAF1FF)
+private fun skyPalette(red: Boolean) = darkColorScheme(
+    primary = if (red) Color(0xFFFF796F) else Color(0xFF86E1F4),
+    onPrimary = if (red) Color(0xFF300303) else Color(0xFF002632),
+    primaryContainer = if (red) Color(0xFF521717) else Color(0xFF123E50),
+    onPrimaryContainer = if (red) Color(0xFFFF9E93) else Color(0xFFC1F3FF),
+    secondary = if (red) Color(0xFFFF9686) else Color(0xFFEFC78B),
+    onSecondary = if (red) Color(0xFF310707) else Color(0xFF372508),
+    secondaryContainer = if (red) Color(0xFF481214) else Color(0xFF20374C),
+    onSecondaryContainer = if (red) Color(0xFFFFAB99) else Color(0xFFD5ECFF),
+    tertiary = if (red) Color(0xFFE25151) else Color(0xFF9ABEFF),
+    background = if (red) Color(0xFF080102) else Color(0xFF060C16),
+    onBackground = if (red) Color(0xFFFFA192) else Color(0xFFE5F1FC),
+    surface = if (red) Color(0xFF150405) else Color(0xFF0C1523),
+    surfaceContainerLowest = if (red) Color(0xFF090101) else Color(0xFF060D18),
+    surfaceContainerLow = if (red) Color(0xFF180405) else Color(0xFF0E1928),
+    surfaceContainer = if (red) Color(0xFF220808) else Color(0xFF121F31),
+    surfaceContainerHigh = if (red) Color(0xFF310D0D) else Color(0xFF19293D),
+    surfaceContainerHighest = if (red) Color(0xFF401112) else Color(0xFF22344A),
+    surfaceVariant = if (red) Color(0xFF360F10) else Color(0xFF22344A),
+    onSurface = if (red) Color(0xFFFFA192) else Color(0xFFEAF4FF),
+    onSurfaceVariant = if (red) Color(0xFFDC7970) else Color(0xFFAABCD1),
+    outline = if (red) Color(0xFFB85D54) else Color(0xFF748AA1),
+    outlineVariant = if (red) Color(0xFF58201E) else Color(0xFF2A3C52),
+    inverseSurface = if (red) Color(0xFF441111) else Color(0xFF25384B),
+    inverseOnSurface = if (red) Color(0xFFFFA192) else Color(0xFFE5F1FC),
+    inversePrimary = if (red) Color(0xFFFF796F) else Color(0xFF86E1F4),
+    error = if (red) Color(0xFFFF8077) else Color(0xFFFFA99F),
+    errorContainer = Color(0xFF411519),
+    onErrorContainer = Color(0xFFFFACA1)
 )
 
-private val NightVisionRedScheme = darkColorScheme(
-    primary = NightRedPrimary,
-    secondary = Color(0xFFFF8A80),
-    tertiary = Color(0xFFD50000),
-    background = Color(0xFF090102),
-    surface = Color(0xFF160305),
-    onPrimary = Color(0xFF2B0000),
-    onBackground = Color(0xFFFFB4AB),
-    onSurface = Color(0xFFFFB4AB)
-)
+private val StarDarkColorScheme = skyPalette(false)
+private val NightVisionRedScheme = skyPalette(true)
 
 @Composable
 fun StarLensTheme(

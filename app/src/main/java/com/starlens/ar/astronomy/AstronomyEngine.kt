@@ -118,6 +118,20 @@ object AstronomyEngine {
         return Pair(sx, sy)
     }
 
+    enum class FinderStatus { BELOW_HORIZON, OUT_OF_VIEW, IN_VIEW, LOCKED }
+
+    fun finderStatus(
+        target: Vec3, attitude: CameraAttitude, width: Float, height: Float,
+        horizontalFovDeg: Float, reticleRadiusPx: Float
+    ): FinderStatus {
+        if (target.z < 0.0) return FinderStatus.BELOW_HORIZON
+        val (x, y) = projectEnuToScreen(target, attitude, width, height, horizontalFovDeg, 0f)
+            ?: return FinderStatus.OUT_OF_VIEW
+        return if (hypot(x - width / 2, y - height / 2) <= reticleRadiusPx) {
+            FinderStatus.LOCKED
+        } else FinderStatus.IN_VIEW
+    }
+
     data class SkyScene(
         val projectedStars: List<ProjectedStar>,
         val projectedConstellations: List<ProjectedConstellation>,
@@ -139,7 +153,8 @@ object AstronomyEngine {
         attitude: CameraAttitude,
         screenWidth: Float,
         screenHeight: Float,
-        horizontalFovDeg: Float
+        horizontalFovDeg: Float,
+        reticleRadiusPx: Float = min(screenWidth, screenHeight) * 0.09f
     ): SkyScene {
         val lstDeg = localSiderealTimeDeg(epochMillis, observer.longitudeDeg)
 
@@ -155,7 +170,7 @@ object AstronomyEngine {
         var bestCenterDistSq = Float.MAX_VALUE
         val centerX = screenWidth * 0.5f
         val centerY = screenHeight * 0.5f
-        val reticleRadiusSq = (min(screenWidth, screenHeight) * 0.09f).let { it * it }
+        val reticleRadiusSq = reticleRadiusPx * reticleRadiusPx
 
         for (star in StarCatalog.arStars) {
             if (star.magnitude > magCutoff) break // arStars is sorted by magnitude ascending!
@@ -176,7 +191,7 @@ object AstronomyEngine {
             val dx = pt.first - centerX
             val dy = pt.second - centerY
             val d2 = dx * dx + dy * dy
-            if (d2 < reticleRadiusSq && d2 < bestCenterDistSq) {
+            if (enu.z >= 0 && d2 <= reticleRadiusSq && d2 < bestCenterDistSq) {
                 bestCenterDistSq = d2
                 bestCenterStar = ps
             }
@@ -185,7 +200,7 @@ object AstronomyEngine {
         // Project 88 constellations' stick-figure segments
         val projectedConstellations = ArrayList<ProjectedConstellation>(32)
         var centeredConstellation: Constellation? = null
-        var bestConstellationDot = 0.88
+        var bestConstellationDot = 0.0
 
         for (constellation in StarCatalog.constellations) {
             // Skip tiny rank-3 faint constellations when zoomed out wide unless aimed near them
@@ -194,7 +209,9 @@ object AstronomyEngine {
             if (dotCenter < 0.15) continue
             if (constellation.rank == 3 && horizontalFovDeg > 65f && dotCenter < 0.90) continue
 
-            if (dotCenter > bestConstellationDot) {
+            if (dotCenter > bestConstellationDot &&
+                finderStatus(cEnu, attitude, screenWidth, screenHeight, horizontalFovDeg, reticleRadiusPx) == FinderStatus.LOCKED
+            ) {
                 bestConstellationDot = dotCenter
                 centeredConstellation = constellation
             }
@@ -286,16 +303,11 @@ object AstronomyEngine {
             )
         }
 
-        val isMoonCentered = projectedMoon != null && run {
-            val dx = projectedMoon.screenX - centerX
-            val dy = projectedMoon.screenY - centerY
-            dx * dx + dy * dy < reticleRadiusSq * 2.2f
-        }
-        val isSunCentered = !isMoonCentered && projectedSun != null && run {
-            val dx = projectedSun.screenX - centerX
-            val dy = projectedSun.screenY - centerY
-            dx * dx + dy * dy < reticleRadiusSq * 2.2f
-        }
+        fun isCentered(enu: Vec3) =
+            finderStatus(enu, attitude, screenWidth, screenHeight, horizontalFovDeg, reticleRadiusPx) == FinderStatus.LOCKED
+
+        val isMoonCentered = isCentered(moonState.enu)
+        val isSunCentered = !isMoonCentered && isCentered(sunState.enu)
 
         return SkyScene(
             projectedStars = projectedStars,

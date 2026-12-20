@@ -4,23 +4,17 @@ import android.graphics.Bitmap
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Typeface
-import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
-import androidx.camera.core.Preview
-import androidx.camera.lifecycle.ProcessCameraProvider
-import androidx.camera.view.PreviewView
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -30,10 +24,10 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
@@ -45,14 +39,21 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.horizontalScroll
+import com.starlens.ar.astronomy.AstronomyEngine.FinderStatus
+import android.widget.Toast
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.starlens.ar.astronomy.*
 import kotlinx.coroutines.delay
 import kotlin.math.*
@@ -63,6 +64,10 @@ fun ArSkyScreen(
     sensorAttitude: CameraAttitude,
     hasSensorHardware: Boolean,
     observerLocation: ObserverLocation,
+    isManualLocation: Boolean,
+    sensorStatus: String,
+    locationStatus: String,
+    onUseAutomaticLocation: () -> Unit,
     cameraPermissionGranted: Boolean,
     nightRedMode: Boolean,
     onRequestCameraPermission: () -> Unit,
@@ -73,17 +78,24 @@ fun ArSkyScreen(
     onManualCheckUpdate: () -> Unit = {}
 ) {
     val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
+    val density = LocalDensity.current
+    val reticleR = with(density) { 24.dp.toPx() }
+    val captureScope = rememberCoroutineScope()
+    val camera = remember { LiveSkyCameraState() }
 
     // Controls: Live rear camera vs simulated dark cosmos backdrop; Sensor tracking vs manual pan
     var useLiveCamera by remember(cameraPermissionGranted) { mutableStateOf(cameraPermissionGranted) }
     var useSensorTracking by remember { mutableStateOf(hasSensorHardware) }
     var manualAzimuth by remember { mutableDoubleStateOf(180.0) }
     var manualAltitude by remember { mutableDoubleStateOf(38.0) }
-    var horizontalFovDeg by remember { mutableFloatStateOf(60f) }
+    var simulatedFov by remember { mutableFloatStateOf(60f) }
+    val live = cameraPermissionGranted && useLiveCamera
+    val horizontalFovDeg = if (live) camera.horizontalFovDeg else simulatedFov
+    LaunchedEffect(live, hasSensorHardware) {
+        if (live || !hasSensorHardware) useSensorTracking = hasSensorHardware
+    }
 
     var showConstellationLines by remember { mutableStateOf(true) }
-    var showStarNames by remember { mutableStateOf(true) }
     var showSearchSheet by remember { mutableStateOf(false) }
     var showLocationSheet by remember { mutableStateOf(false) }
     var isCapturingFrame by remember { mutableStateOf(false) }
@@ -92,7 +104,7 @@ fun ArSkyScreen(
     var selectedConstellation by remember { mutableStateOf<Constellation?>(null) }
     var selectedSolarBody by remember { mutableStateOf<String?>(null) } // "MOON" or "SUN"
     var guideConstellation by remember { mutableStateOf<Constellation?>(null) }
-    var guideSolarBody by remember { mutableStateOf<String?>(null) } // "MOON" or "SUN" 
+    var guideSolarBody by remember { mutableStateOf<String?>(null) } // "MOON" or "SUN"
 
     var canvasSize by remember { mutableStateOf(IntSize(1080, 1920)) }
 
@@ -118,7 +130,8 @@ fun ArSkyScreen(
         observerLocation,
         activeAttitude,
         canvasSize,
-        horizontalFovDeg
+        horizontalFovDeg,
+        reticleR
     ) {
         AstronomyEngine.computeSkyScene(
             epochMillis = currentEpochMillis,
@@ -126,7 +139,8 @@ fun ArSkyScreen(
             attitude = activeAttitude,
             screenWidth = canvasSize.width.toFloat().coerceAtLeast(100f),
             screenHeight = canvasSize.height.toFloat().coerceAtLeast(100f),
-            horizontalFovDeg = horizontalFovDeg
+            horizontalFovDeg = horizontalFovDeg,
+            reticleRadiusPx = reticleR
         )
     }
 
@@ -136,45 +150,42 @@ fun ArSkyScreen(
             .build()
     }
 
-    val accentColor = if (nightRedMode) Color(0xFFFF5252) else Color(0xFF64D2FF)
-    val lineGlowColor = if (nightRedMode) Color(0xAAFF5252) else Color(0xAA5CC8FF)
-    val highlightLineColor = if (nightRedMode) Color(0xFFFF8A80) else Color(0xFFFFD573)
-    val cardBg = if (nightRedMode) Color(0xD91A0406) else Color(0xCC091226)
+    val colors = MaterialTheme.colorScheme
+    val accentColor = colors.primary
+    val lineGlowColor = accentColor.copy(alpha = 0.48f)
+    val highlightLineColor = colors.secondary
+    val cardBg = colors.surface.copy(alpha = 0.94f)
+    val latestScene by rememberUpdatedState(skyScene)
+    val latestAttitude by rememberUpdatedState(activeAttitude)
+    val lst = remember(currentEpochMillis, observerLocation) {
+        AstronomyEngine.localSiderealTimeDeg(currentEpochMillis, observerLocation.longitudeDeg)
+    }
+    fun centerOf(constellation: Constellation) = AstronomyEngine.raDecToEnu(
+        constellation.centerRaHours, constellation.centerDecDeg, lst, observerLocation.latitudeDeg
+    )
+    val finderEnu = when (guideSolarBody) {
+        "MOON" -> skyScene.moonState.enu
+        "SUN" -> skyScene.sunState.enu
+        else -> guideConstellation?.let(::centerOf)
+    }
+    val finderStatus = finderEnu?.let {
+        AstronomyEngine.finderStatus(
+            it, activeAttitude, canvasSize.width.toFloat(), canvasSize.height.toFloat(), horizontalFovDeg, reticleR
+        )
+    }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(0xFF040814))
+            .background(colors.background)
             .onSizeChanged { canvasSize = it }
     ) {
         // ==================== 1. Rear Camera Preview OR Simulated Cosmos ====================
-        if (cameraPermissionGranted && useLiveCamera) {
-            AndroidView(
-                modifier = Modifier.fillMaxSize(),
-                factory = { ctx ->
-                    val previewView = PreviewView(ctx).apply {
-                        scaleType = PreviewView.ScaleType.FILL_CENTER
-                        implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-                    }
-                    val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
-                    cameraProviderFuture.addListener({
-                        runCatching {
-                            val cameraProvider = cameraProviderFuture.get()
-                            val preview = Preview.Builder().build().also {
-                                it.surfaceProvider = previewView.surfaceProvider
-                            }
-                            cameraProvider.unbindAll()
-                            cameraProvider.bindToLifecycle(
-                                lifecycleOwner,
-                                CameraSelector.DEFAULT_BACK_CAMERA,
-                                preview,
-                                imageCapture
-                            )
-                        }
-                    }, ContextCompat.getMainExecutor(ctx))
-                    previewView
-                }
-            )
+        if (live) {
+            LiveSkyCamera(camera, imageCapture, Modifier.fillMaxSize()) {
+                useLiveCamera = false
+                Toast.makeText(context, "后置相机不可用，已切换到模拟星图", Toast.LENGTH_SHORT).show()
+            }
             // Subtle AR contrast tint so constellation labels remain crisp over any sky brightness
             Box(
                 modifier = Modifier
@@ -201,56 +212,57 @@ fun ArSkyScreen(
         }
 
         // ==================== 2. Interactive AR Star & Constellation Overlay ====================
-        val constellationLabelPaint = remember(nightRedMode) {
+        val constellationLabelPaint = remember(nightRedMode, density) {
             Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = if (nightRedMode) android.graphics.Color.rgb(255, 138, 128) else android.graphics.Color.rgb(158, 224, 255)
-                textSize = 36f
+                textSize = with(density) { 13.sp.toPx() }
                 typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
                 textAlign = Paint.Align.CENTER
                 setShadowLayer(10f, 0f, 2f, android.graphics.Color.BLACK)
             }
         }
-        val starLabelPaint = remember(nightRedMode) {
+        val starLabelPaint = remember(nightRedMode, density) {
             Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = if (nightRedMode) android.graphics.Color.rgb(255, 180, 170) else android.graphics.Color.rgb(232, 242, 255)
-                textSize = 27f
+                textSize = with(density) { 11.sp.toPx() }
                 textAlign = Paint.Align.LEFT
                 setShadowLayer(8f, 0f, 1.5f, android.graphics.Color.BLACK)
             }
         }
-        val cardinalPaint = remember(nightRedMode) {
+        val cardinalPaint = remember(nightRedMode, density) {
             Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = if (nightRedMode) android.graphics.Color.rgb(255, 110, 110) else android.graphics.Color.rgb(255, 215, 120)
-                textSize = 32f
+                textSize = with(density) { 12.sp.toPx() }
                 typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
                 textAlign = Paint.Align.CENTER
                 setShadowLayer(8f, 0f, 2f, android.graphics.Color.BLACK)
             }
         }
 
+        val systemBarHeight = WindowInsets.statusBars.getTop(density)
         Canvas(
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(Unit) {
+                .pointerInput(live, hasSensorHardware) {
                     detectTransformGestures { _, pan, zoom, _ ->
-                        if (abs(zoom - 1f) > 0.005f) {
-                            horizontalFovDeg = (horizontalFovDeg / zoom).coerceIn(24f, 95f)
-                        }
-                        if (abs(pan.x) > 1.2f || abs(pan.y) > 1.2f) {
+                        if (live && zoom != 1f) camera.zoomBy(zoom)
+                        if (!live && zoom != 1f) simulatedFov = (simulatedFov / zoom).coerceIn(24f, 95f)
+                        if ((!live || !hasSensorHardware) && zoom == 1f && pan.getDistance() > 1f) {
                             if (useSensorTracking) {
-                                manualAzimuth = activeAttitude.azimuthDeg
-                                manualAltitude = activeAttitude.altitudeDeg
+                                manualAzimuth = latestAttitude.azimuthDeg
+                                manualAltitude = latestAttitude.altitudeDeg
                                 useSensorTracking = false
                             }
-                            val degPerPx = horizontalFovDeg / size.width.coerceAtLeast(1).toFloat()
+                            val degPerPx = (if (live) camera.horizontalFovDeg else simulatedFov) / size.width.coerceAtLeast(1)
                             manualAzimuth = ((manualAzimuth - pan.x * degPerPx) % 360.0 + 360.0) % 360.0
-                            manualAltitude = (manualAltitude + pan.y * degPerPx).coerceIn(-85.0, 88.0)
+                            manualAltitude = (manualAltitude + pan.y * degPerPx).coerceIn(-89.0, 89.0)
                         }
                     }
                 }
-                .pointerInput(skyScene) {
+                .pointerInput(Unit) {
                     detectTapGestures { tapOffset ->
-                        val hitRadiusSq = 48.dp.toPx().let { it * it }
+                        val skyScene = latestScene
+                        val hitRadiusSq = 28.dp.toPx().let { it * it }
                         // Check Moon and Sun first
                         val pm = skyScene.projectedMoon
                         if (pm != null) {
@@ -312,6 +324,26 @@ fun ArSkyScreen(
         ) {
             val cx = size.width * 0.5f
             val cy = size.height * 0.5f
+            val inset = 6.dp.toPx()
+            val bottomLimit = size.height - 68.dp.toPx()
+            val topLimit = systemBarHeight + 130.dp.toPx()
+            val labels = ArrayList<Rect>()
+            fun drawLabel(text: String, x: Float, y: Float, paint: Paint, offset: Float = 0f) {
+                if (x !in inset..size.width - inset || y - paint.textSize < topLimit || y > bottomLimit) return
+                val width = paint.measureText(text)
+                if (width > size.width - 2 * inset) return
+                val centered = paint.textAlign == Paint.Align.CENTER
+                val left = when {
+                    centered -> (x - width / 2).coerceIn(inset, size.width - inset - width)
+                    x + offset + width <= size.width - inset -> x + offset
+                    else -> x - offset - width
+                }
+                if (left < inset) return
+                val bounds = Rect(left - inset, y - paint.textSize, left + width + inset, y + inset)
+                if (labels.any { it.overlaps(bounds) }) return
+                labels.add(bounds)
+                drawContext.canvas.nativeCanvas.drawText(text, if (centered) left + width / 2 else left, y, paint)
+            }
 
             // 2a. Draw local horizon line
             val hPts = skyScene.horizonLinePoints
@@ -359,7 +391,7 @@ fun ArSkyScreen(
                     }
 
                     if (pc.labelX != null && pc.labelY != null) {
-                        constellationLabelPaint.textSize = if (isHighlighted) 40f else 33f
+                        constellationLabelPaint.textSize = if (isHighlighted) 14.sp.toPx() else 12.sp.toPx()
                         constellationLabelPaint.color = if (isHighlighted) {
                             highlightLineColor.toArgb()
                         } else if (nightRedMode) {
@@ -367,8 +399,10 @@ fun ArSkyScreen(
                         } else {
                             Color(0xDD90E0FF).toArgb()
                         }
-                        drawContext.canvas.nativeCanvas.drawText(
-                            "${pc.constellation.nameZh} ${pc.constellation.nameLatin}",
+                        val title = "${pc.constellation.nameZh} ${pc.constellation.nameLatin}"
+                        val room = min(pc.labelX, size.width - pc.labelX) - inset
+                        drawLabel(
+                            if (constellationLabelPaint.measureText(title) <= room * 2) title else pc.constellation.nameZh,
                             pc.labelX,
                             pc.labelY - 12.dp.toPx(),
                             constellationLabelPaint
@@ -437,12 +471,10 @@ fun ArSkyScreen(
                     horizontalFovDeg < 48f -> 3.3f
                     else -> 2.35f
                 }
-                if (showStarNames && (mag <= magLimitForLabel || ps.star.hipId == 11767)) {
-                    drawContext.canvas.nativeCanvas.drawText(
+                if (mag <= magLimitForLabel || ps.star.hipId == 11767) {
+                    drawLabel(
                         ps.star.nameZh.substringBefore("("),
-                        pos.x + baseRadius + 6.dp.toPx(),
-                        pos.y + 4.dp.toPx(),
-                        starLabelPaint
+                        pos.x, pos.y + 4.dp.toPx(), starLabelPaint, baseRadius + inset
                     )
                 }
             }
@@ -475,19 +507,7 @@ fun ArSkyScreen(
                         style = Stroke(width = 2.dp.toPx())
                     )
                 }
-                if (showStarNames) {
-                    drawContext.canvas.nativeCanvas.drawText(
-                        "太阳",
-                        sunPos.x + sunRadius + 8.dp.toPx(),
-                        sunPos.y + 5.dp.toPx(),
-                        cardinalPaint.apply {
-                            textAlign = Paint.Align.LEFT
-                            textSize = 31f
-                        }
-                    )
-                    cardinalPaint.textAlign = Paint.Align.CENTER
-                    cardinalPaint.textSize = 32f
-                }
+                drawLabel("太阳", sunPos.x, sunPos.y + 5.dp.toPx(), starLabelPaint, sunRadius + inset)
             }
 
             skyScene.projectedMoon?.let { moon ->
@@ -560,24 +580,17 @@ fun ArSkyScreen(
                     )
                 }
 
-                if (showStarNames) {
-                    val pct = (moon.state.illuminationFraction * 100.0).roundToInt()
-                    drawContext.canvas.nativeCanvas.drawText(
-                        "月球 · ${moon.state.phaseNameZh} $pct%",
-                        moonPos.x + moonRadius + 8.dp.toPx(),
-                        moonPos.y + 5.dp.toPx(),
-                        starLabelPaint
-                    )
-                }
+                val pct = (moon.state.illuminationFraction * 100.0).roundToInt()
+                drawLabel("月球 · ${moon.state.phaseNameZh} $pct%", moonPos.x, moonPos.y + 5.dp.toPx(),
+                    starLabelPaint, moonRadius + inset)
             }
 
             // 2d. Draw Cardinal Compass Marks along Horizon
             for ((label, x, y) in skyScene.cardinalMarks) {
-                drawContext.canvas.nativeCanvas.drawText(label, x, y - 8.dp.toPx(), cardinalPaint)
+                drawLabel(label, x, y - 8.dp.toPx(), cardinalPaint)
             }
 
             // 2e. Center Aiming Reticle
-            val reticleR = 24.dp.toPx()
             drawCircle(
                 color = accentColor.copy(alpha = 0.55f),
                 radius = reticleR,
@@ -594,245 +607,127 @@ fun ArSkyScreen(
             )
 
             // 2f. Directional Finder Arrow for Moon, Sun, or a Constellation
-            val finderEnu: Vec3? = when (guideSolarBody) {
-                "MOON" -> skyScene.moonState.enu
-                "SUN" -> skyScene.sunState.enu
-                else -> guideConstellation?.let { targetConst ->
-                    StarCatalog.constellationCentroids[targetConst.id]?.let { cVecJ2000 ->
-                        val lstDeg = AstronomyEngine.localSiderealTimeDeg(currentEpochMillis, observerLocation.longitudeDeg)
-                        val (tRa, tDec) = Vec3.toRaDec(cVecJ2000)
-                        AstronomyEngine.raDecToEnu(tRa, tDec, lstDeg, observerLocation.latitudeDeg)
-                    }
-                }
-            }
-            if (finderEnu != null) {
-                run {
-                    val tEnu = finderEnu
-                    val dx = tEnu.dot(activeAttitude.right).toFloat()
-                    val dy = -tEnu.dot(activeAttitude.up).toFloat()
-                    val dz = tEnu.dot(activeAttitude.forward).toFloat()
-                    if (dz > 0.94f) {
-                        // Target reached! Draw lock ring
-                        drawCircle(
-                            color = highlightLineColor,
-                            radius = reticleR * 1.6f,
-                            center = Offset(cx, cy),
-                            style = Stroke(width = 2.5.dp.toPx())
-                        )
-                    } else {
-                        val len = hypot(dx, dy).coerceAtLeast(1e-4f)
-                        val ux = dx / len
-                        val uy = dy / len
-                        val startD = reticleR + 14.dp.toPx()
-                        val endD = reticleR + 58.dp.toPx()
-                        val tip = Offset(cx + ux * endD, cy + uy * endD)
-                        drawLine(
-                            color = highlightLineColor,
-                            start = Offset(cx + ux * startD, cy + uy * startD),
-                            end = tip,
-                            strokeWidth = 3.dp.toPx(),
-                            cap = StrokeCap.Round
-                        )
-                        drawCircle(color = highlightLineColor, radius = 5.dp.toPx(), center = tip)
-                    }
+            if (finderEnu != null && finderStatus != FinderStatus.BELOW_HORIZON) {
+                if (finderStatus == FinderStatus.LOCKED) {
+                    drawCircle(highlightLineColor, reticleR, center, style = Stroke(2.dp.toPx()))
+                } else {
+                    val dx = finderEnu.dot(activeAttitude.right).toFloat()
+                    val dy = -finderEnu.dot(activeAttitude.up).toFloat()
+                    val length = hypot(dx, dy)
+                    // For an exactly opposite target either direction is valid.
+                    val axis = if (length < 1e-5f) Offset(1f, 0f) else Offset(dx, dy) / length
+                    val wing = Offset(-axis.y, axis.x) * 6.dp.toPx()
+                    val tip = center + axis * (reticleR + 42.dp.toPx())
+                    val base = tip - axis * 9.dp.toPx()
+                    val stroke = 2.5.dp.toPx()
+                    drawLine(highlightLineColor, center + axis * (reticleR + 9.dp.toPx()), tip, stroke, StrokeCap.Round)
+                    drawLine(highlightLineColor, base + wing, tip, stroke, StrokeCap.Round)
+                    drawLine(highlightLineColor, base - wing, tip, stroke, StrokeCap.Round)
                 }
             }
         }
 
-        // ==================== 3. Top Glass HUD Controls ====================
+        // Aiming data and actions stay clear of the central reticle.
         Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .statusBarsPadding()
-                .padding(horizontal = 12.dp, vertical = 8.dp),
+            Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 12.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // Top Status Row: Compass + Live Aiming Constellation + Action Icons
             Surface(
-                color = cardBg,
-                shape = RoundedCornerShape(18.dp),
-                border = BorderStroke(1.dp, accentColor.copy(alpha = 0.35f)),
-                modifier = Modifier.fillMaxWidth()
+                color = cardBg, shape = RoundedCornerShape(20.dp),
+                border = BorderStroke(1.dp, colors.outlineVariant)
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        val dirText = AstronomyEngine.compassLabel(activeAttitude.azimuthDeg)
-                        Text(
-                            text = "$dirText ${"%.0f°".format(activeAttitude.azimuthDeg)} · 仰角 ${"%+.0f°".format(activeAttitude.altitudeDeg)} · ${"%.0f°".format(horizontalFovDeg)}",
-                            color = accentColor,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        val aimedLabel = when {
-                            skyScene.isMoonCentered -> "月球 · ${skyScene.moonState.phaseNameZh} ${(skyScene.moonState.illuminationFraction * 100.0).roundToInt()}%"
-                            skyScene.isSunCentered -> "太阳 · ${skyScene.sunState.constellationNameZh.ifBlank { "Sun" }}"
-                            skyScene.centeredStar != null -> "${skyScene.centeredStar.star.nameZh} · ${skyScene.centeredStar.constellationNameZh}"
-                            skyScene.centeredConstellation != null -> "${skyScene.centeredConstellation.nameZh} · ${skyScene.centeredConstellation.nameLatin}"
-                            else -> "对准夜空查看星图"
+                Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            val aimedLabel = when {
+                                skyScene.isMoonCentered -> "月球 · ${skyScene.moonState.phaseNameZh}"
+                                skyScene.isSunCentered -> "太阳 · 请勿直视"
+                                skyScene.centeredStar != null -> "${skyScene.centeredStar.star.nameZh} · ${skyScene.centeredStar.constellationNameZh}"
+                                skyScene.centeredConstellation != null -> skyScene.centeredConstellation.nameZh
+                                activeAttitude.altitudeDeg < 0 -> "地平线下"
+                                else -> if (live) "实景星空" else "模拟星图"
+                            }
+                            Text(aimedLabel, color = colors.onSurface, style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            val dir = AstronomyEngine.compassLabel(activeAttitude.azimuthDeg)
+                            Text("$dir %.0f°  ·  仰角 %+.0f°".format(activeAttitude.azimuthDeg, activeAttitude.altitudeDeg),
+                                color = accentColor, style = MaterialTheme.typography.labelMedium, maxLines = 1)
                         }
-                        Text(
-                            text = aimedLabel,
-                            color = Color.White,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        IconButton(onClick = { showSearchSheet = true }) {
+                            Icon(Icons.Default.Search, "寻星向导", tint = accentColor)
+                        }
+                        IconButton(onClick = onToggleNightRedMode) {
+                            Icon(Icons.Default.RemoveRedEye, if (nightRedMode) "退出红光模式" else "红光护眼",
+                                tint = if (nightRedMode) accentColor else colors.onSurfaceVariant)
+                        }
+                        IconButton(onClick = onManualCheckUpdate) {
+                            Icon(Icons.Default.SystemUpdate, "检查更新", tint = colors.onSurfaceVariant)
+                        }
                     }
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        IconButton(
-                            onClick = { showSearchSheet = true },
-                            modifier = Modifier.size(36.dp)
-                        ) {
-                            Icon(Icons.Default.Search, contentDescription = "寻星向导", tint = accentColor)
-                        }
-                        IconButton(
-                            onClick = { showLocationSheet = true },
-                            modifier = Modifier.size(36.dp)
-                        ) {
-                            Icon(Icons.Default.LocationOn, contentDescription = "观测地点", tint = accentColor)
-                        }
-                        IconButton(
-                            onClick = onToggleNightRedMode,
-                            modifier = Modifier.size(34.dp)
-                        ) {
-                            Icon(
-                                Icons.Default.RemoveRedEye,
-                                contentDescription = "红光护眼",
-                                tint = if (nightRedMode) Color(0xFFFF5252) else Color.White.copy(alpha = 0.8f)
-                            )
-                        }
-                        IconButton(
-                            onClick = onManualCheckUpdate,
-                            modifier = Modifier.size(34.dp)
-                        ) {
-                            Icon(
-                                Icons.Default.SystemUpdate,
-                                contentDescription = "检查 GitHub 更新",
-                                tint = accentColor
-                            )
-                        }
+                    HorizontalDivider(Modifier.padding(vertical = 6.dp), color = colors.outlineVariant)
+                    Row(Modifier.fillMaxWidth().clickable { showLocationSheet = true }.heightIn(min = 30.dp),
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                        Icon(Icons.Default.LocationOn, "观测地点", Modifier.size(15.dp), tint = accentColor)
+                        val place = observerLocation.label.substringBefore(" (").substringBefore("（")
+                        Text(place, color = colors.onSurface, style = MaterialTheme.typography.labelMedium,
+                            modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(if (useSensorTracking) sensorStatus else if (hasSensorHardware) "手动" else "无方向传感器",
+                            color = if (useSensorTracking) colors.secondary else colors.onSurfaceVariant,
+                            style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                        Text("  视场 %.1f°".format(horizontalFovDeg), color = colors.onSurfaceVariant,
+                            style = MaterialTheme.typography.labelMedium)
                     }
                 }
             }
 
-            // Quick Filter Chips Row
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                // Camera Mode Chip
-                HudChip(
-                    label = if (cameraPermissionGranted && useLiveCamera) "实景" else "模拟",
-                    icon = Icons.Default.Videocam,
-                    active = cameraPermissionGranted && useLiveCamera,
-                    accent = accentColor,
-                    onClick = {
-                        if (!cameraPermissionGranted) {
-                            onRequestCameraPermission()
-                        } else {
-                            useLiveCamera = !useLiveCamera
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                HudChip(if (live) "实景 %.1f×".format(camera.zoomRatio) else "模拟", Icons.Default.Videocam, live) {
+                    if (!cameraPermissionGranted) onRequestCameraPermission() else useLiveCamera = !live
+                }
+                if (hasSensorHardware) {
+                    HudChip(if (useSensorTracking) "跟随" else "回正", Icons.Default.Explore, useSensorTracking) {
+                        if (useSensorTracking) {
+                            manualAzimuth = activeAttitude.azimuthDeg
+                            manualAltitude = activeAttitude.altitudeDeg
+                            if (live) {
+                                simulatedFov = horizontalFovDeg.coerceIn(24f, 95f)
+                                useLiveCamera = false
+                            }
                         }
-                    }
-                )
-
-                // Gyroscope / Touch Mode Chip
-                HudChip(
-                    label = if (useSensorTracking) "陀螺仪" else "回正",
-                    icon = Icons.Default.Explore,
-                    active = useSensorTracking,
-                    accent = accentColor,
-                    onClick = {
-                        if (hasSensorHardware) {
-                            useSensorTracking = !useSensorTracking
-                        }
-                    }
-                )
-
-                // Constellation Lines Chip
-                HudChip(
-                    label = "星座线",
-                    icon = Icons.Default.AutoAwesome,
-                    active = showConstellationLines,
-                    accent = accentColor,
-                    onClick = { showConstellationLines = !showConstellationLines }
-                )
-            }
-
-            // Active Finder Guide Banner
-            val activeGuideName = when (guideSolarBody) {
-                "MOON" -> "月球 (${skyScene.moonState.phaseNameZh})"
-                "SUN" -> "太阳"
-                else -> guideConstellation?.nameZh
-            }
-            activeGuideName?.let { targetName ->
-                Surface(
-                    color = Color(0xDD1A2744),
-                    shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(1.dp, highlightLineColor)
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = "寻星引导中：请顺着中心黄色箭头转动手机寻找【$targetName】",
-                            color = highlightLineColor,
-                            fontSize = 12.sp,
-                            modifier = Modifier.weight(1f)
-                        )
-                        TextButton(
-                            onClick = {
-                                guideConstellation = null
-                                guideSolarBody = null
-                            },
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
-                        ) {
-                            Text("结束", color = Color.White, fontSize = 12.sp)
-                        }
+                        useSensorTracking = !useSensorTracking
                     }
                 }
+                HudChip("星座线", Icons.Default.AutoAwesome, showConstellationLines) {
+                    showConstellationLines = !showConstellationLines
+                }
             }
-        }
 
-        // ==================== 4. Permission Prompt Pill (if camera not yet authorized) ====================
-        if (!cameraPermissionGranted) {
-            Surface(
-                color = cardBg,
-                shape = RoundedCornerShape(20.dp),
-                border = BorderStroke(1.dp, accentColor),
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .padding(horizontal = 28.dp)
-            ) {
-                Column(
-                    modifier = Modifier.padding(20.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Icon(Icons.Default.CameraAlt, contentDescription = null, tint = accentColor, modifier = Modifier.size(36.dp))
-                    Text("开启后置摄像头实景星空", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 17.sp)
-                    Text(
-                        "授权相机权限后，将手机后置镜头对准夜空即可在真实画面上实时叠加星座连线与恒星名称。当前已为您展示实时天文深空模拟画面。",
-                        color = Color.White.copy(alpha = 0.8f),
-                        fontSize = 13.sp
-                    )
-                    Button(
-                        onClick = onRequestCameraPermission,
-                        colors = ButtonDefaults.buttonColors(containerColor = accentColor, contentColor = Color(0xFF031424))
-                    ) {
-                        Text("授权开启后置相机 AR", fontWeight = FontWeight.Bold)
+            if (finderStatus != null) {
+                val name = when (guideSolarBody) {
+                    "MOON" -> "月球"
+                    "SUN" -> "太阳"
+                    else -> guideConstellation?.nameZh.orEmpty()
+                }
+                val instruction = when (finderStatus) {
+                    FinderStatus.BELOW_HORIZON -> "已在地平线下"
+                    FinderStatus.LOCKED -> "已对准"
+                    FinderStatus.IN_VIEW -> "已进入视野，移至准星"
+                    FinderStatus.OUT_OF_VIEW -> if (useSensorTracking) "沿箭头转动手机" else "沿箭头方向移动视野"
+                }
+                Surface(color = cardBg, shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, colors.secondary.copy(alpha = 0.5f))) {
+                    Row(Modifier.fillMaxWidth().padding(start = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("$name  ·  $instruction", color = colors.secondary, style = MaterialTheme.typography.labelLarge)
+                            if (guideSolarBody == "SUN") {
+                                Text("请勿直视太阳或使用未滤光的望远镜", color = colors.error, fontSize = 11.sp)
+                            }
+                        }
+                        TextButton(onClick = {
+                            guideConstellation = null
+                            guideSolarBody = null
+                        }) { Text("结束") }
                     }
                 }
             }
@@ -854,7 +749,8 @@ fun ArSkyScreen(
                     border = BorderStroke(1.dp, highlightLineColor.copy(alpha = 0.7f)),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Column(modifier = Modifier.heightIn(max = 230.dp).verticalScroll(rememberScrollState()).padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -876,7 +772,7 @@ fun ArSkyScreen(
                                 },
                                 modifier = Modifier.size(28.dp)
                             ) {
-                                Icon(Icons.Default.Close, contentDescription = "关闭", tint = Color.White.copy(alpha = 0.75f))
+                                Icon(Icons.Default.Close, contentDescription = "关闭", tint = colors.onSurfaceVariant)
                             }
                         }
 
@@ -892,7 +788,7 @@ fun ArSkyScreen(
                             )
                             Text(
                                 text = "赤经 ${"%.2f".format(m.raHours)}h 赤纬 ${"%+.1f°".format(m.decDeg)}  |  月龄 ${"%.1f".format(m.lunarAgeDays)}天  |  距离 ${"%.1f".format(m.distanceKm / 10000.0)}万km  |  视直径 ${"%.2f°".format(m.angularDiameterDeg)}",
-                                color = Color.White.copy(alpha = 0.85f),
+                                color = colors.onSurfaceVariant,
                                 fontSize = 12.sp
                             )
                         } else if (selectedSolarBody == "SUN") {
@@ -907,13 +803,13 @@ fun ArSkyScreen(
                             )
                             Text(
                                 text = "赤经 ${"%.2f".format(s.raHours)}h 赤纬 ${"%+.1f°".format(s.decDeg)}  |  距离 ${"%.3f".format(s.distanceAu)} AU  |  视直径 ${"%.2f°".format(s.angularDiameterDeg)}",
-                                color = Color.White.copy(alpha = 0.85f),
+                                color = colors.onSurfaceVariant,
                                 fontSize = 12.sp
                             )
                             if (s.altitudeDeg > -2.0) {
                                 Text(
                                     text = "安全提示：请勿用裸眼或未装太阳滤光膜的望远镜直视太阳。",
-                                    color = Color(0xFFFFB74D),
+                                    color = colors.secondary,
                                     fontSize = 12.sp
                                 )
                             }
@@ -933,7 +829,7 @@ fun ArSkyScreen(
                             )
                             Text(
                                 text = "色温光谱：${ps.star.spectralLabel}  |  赤经 ${"%.2f".format(ps.star.raHours)}h 赤纬 ${"%+.1f°".format(ps.star.decDeg)}  |  仰角 ${"%+.1f°".format(ps.altitudeDeg)}",
-                                color = Color.White.copy(alpha = 0.85f),
+                                color = colors.onSurfaceVariant,
                                 fontSize = 12.sp
                             )
                         }
@@ -941,7 +837,7 @@ fun ArSkyScreen(
                         selectedConstellation?.let { c ->
                             Text(
                                 text = "【${c.season}】${c.description}",
-                                color = Color.White.copy(alpha = 0.88f),
+                                color = colors.onSurfaceVariant,
                                 fontSize = 13.sp,
                                 lineHeight = 18.sp
                             )
@@ -950,176 +846,109 @@ fun ArSkyScreen(
                 }
             }
 
-            // Quick Capture & Upload Star Photo Bar right above bottom navigation!
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                if (cameraPermissionGranted && useLiveCamera) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (live) {
                     Button(
+                        enabled = camera.isReady && !isCapturingFrame,
                         onClick = {
-                            if (!isCapturingFrame) {
-                                isCapturingFrame = true
-                                imageCapture.takePicture(
-                                    ContextCompat.getMainExecutor(context),
-                                    object : ImageCapture.OnImageCapturedCallback() {
-                                        override fun onCaptureSuccess(image: ImageProxy) {
-                                            val bmp = imageProxyToRotatedBitmap(image)
-                                            image.close()
-                                            isCapturingFrame = false
-                                            if (bmp != null) {
-                                                onCapturedPhotoForSolve(bmp)
+                            isCapturingFrame = true
+                            imageCapture.takePicture(
+                                ContextCompat.getMainExecutor(context),
+                                object : ImageCapture.OnImageCapturedCallback() {
+                                    override fun onCaptureSuccess(image: ImageProxy) {
+                                        captureScope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                                            val bitmap = try {
+                                                withContext(Dispatchers.Default) { imageProxyToRotatedBitmap(image) }
+                                            } finally {
+                                                image.close()
+                                                isCapturingFrame = false
                                             }
-                                        }
-
-                                        override fun onError(exception: ImageCaptureException) {
-                                            isCapturingFrame = false
+                                            if (bitmap != null) onCapturedPhotoForSolve(bitmap)
+                                            else Toast.makeText(context, "照片读取失败，请重试", Toast.LENGTH_SHORT).show()
                                         }
                                     }
-                                )
-                            }
+
+                                    override fun onError(exception: ImageCaptureException) {
+                                        isCapturingFrame = false
+                                        if (camera.isReady) Toast.makeText(context, "拍照失败，请重试", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            )
                         },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = Color(0xDD14284B),
-                            contentColor = Color.White
-                        ),
-                        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.6f)),
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.weight(1f)
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.weight(1f).heightIn(min = 50.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp)
                     ) {
-                        Icon(Icons.Default.PhotoCamera, contentDescription = null, tint = accentColor, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(if (isCapturingFrame) "拍摄中..." else "拍照识星", fontSize = 13.sp)
+                        Icon(Icons.Default.PhotoCamera, null, Modifier.size(19.dp))
+                        Spacer(Modifier.width(7.dp))
+                        Text(when {
+                            isCapturingFrame -> "拍摄中…"
+                            !camera.isReady -> "准备相机…"
+                            else -> "拍照识星"
+                        })
+                    }
+                } else {
+                    Button(
+                        onClick = { if (cameraPermissionGranted) useLiveCamera = true else onRequestCameraPermission() },
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.weight(1f).heightIn(min = 50.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp)
+                    ) {
+                        Icon(Icons.Default.Videocam, null, Modifier.size(19.dp))
+                        Spacer(Modifier.width(7.dp))
+                        Text(if (cameraPermissionGranted) "开启实景" else "授权相机")
                     }
                 }
-
-                Button(
+                OutlinedButton(
                     onClick = onNavigateToPhotoRecognition,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = accentColor,
-                        contentColor = Color(0xFF041322)
-                    ),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.weight(1f)
+                    colors = ButtonDefaults.outlinedButtonColors(containerColor = cardBg),
+                    border = BorderStroke(1.dp, colors.outlineVariant),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.weight(1f).heightIn(min = 50.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp)
                 ) {
-                    Icon(Icons.Default.AddPhotoAlternate, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("相册识星", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    Icon(Icons.Default.AddPhotoAlternate, null, Modifier.size(19.dp))
+                    Spacer(Modifier.width(7.dp))
+                    Text("相册识星")
                 }
             }
         }
 
-        // ==================== 6. Constellation & Star Finder Modal Sheet ====================
         if (showSearchSheet) {
             ModalBottomSheet(
                 onDismissRequest = { showSearchSheet = false },
-                containerColor = Color(0xFF0C152B),
-                contentColor = Color.White
+                containerColor = colors.surface, contentColor = colors.onSurface
             ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp)
-                        .padding(bottom = 28.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Text("寻星向导 · 太阳、月球与 88 星座", fontWeight = FontWeight.Bold, fontSize = 18.sp, color = accentColor)
-                    Text("点击目标后，AR 主界面会出现方向引导箭头带您对准目标位置", fontSize = 13.sp, color = Color.White.copy(alpha = 0.7f))
-
+                Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp)) {
+                    Text("寻星向导", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                    Text("按当前观测点计算，星座以中心位置为准", color = colors.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(vertical = 8.dp))
                     LazyColumn(
-                        modifier = Modifier.heightIn(max = 380.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                        modifier = Modifier.heightIn(max = 480.dp),
+                        contentPadding = PaddingValues(bottom = 20.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         item {
-                            val m = skyScene.moonState
-                            val pct = (m.illuminationFraction * 100.0).roundToInt()
-                            val altStatus = if (m.altitudeDeg >= 0.0) "仰角 ${"%+.0f°".format(m.altitudeDeg)}" else "地平线下 ${"%.0f°".format(m.altitudeDeg)}"
-                            Surface(
-                                color = Color(0xFF1B2B52),
-                                shape = RoundedCornerShape(12.dp),
-                                border = BorderStroke(1.dp, highlightLineColor.copy(alpha = 0.45f)),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        guideSolarBody = "MOON"
-                                        guideConstellation = null
-                                        selectedSolarBody = "MOON"
-                                        selectedStar = null
-                                        selectedConstellation = null
-                                        showSearchSheet = false
-                                    }
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text("月球 · ${m.phaseNameZh} $pct%", fontWeight = FontWeight.Bold, color = Color.White)
-                                        Text("${AstronomyEngine.compassLabel(m.azimuthDeg)} ${"%.0f°".format(m.azimuthDeg)} · $altStatus", fontSize = 12.sp, color = highlightLineColor)
-                                    }
-                                    Icon(Icons.Default.MyLocation, contentDescription = null, tint = highlightLineColor)
-                                }
+                            val moon = skyScene.moonState
+                            FinderRow("月球 · ${moon.phaseNameZh} ${(moon.illuminationFraction * 100).roundToInt()}%",
+                                moon.enu, Icons.Default.NightsStay) {
+                                guideSolarBody = "MOON"
+                                guideConstellation = null
+                                showSearchSheet = false
                             }
                         }
                         item {
-                            val s = skyScene.sunState
-                            val altStatus = if (s.altitudeDeg >= 0.0) "仰角 ${"%+.0f°".format(s.altitudeDeg)}" else "地平线下 ${"%.0f°".format(s.altitudeDeg)}"
-                            Surface(
-                                color = Color(0xFF1B2B52),
-                                shape = RoundedCornerShape(12.dp),
-                                border = BorderStroke(1.dp, Color(0xFFFFD54F).copy(alpha = 0.45f)),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        guideSolarBody = "SUN"
-                                        guideConstellation = null
-                                        selectedSolarBody = "SUN"
-                                        selectedStar = null
-                                        selectedConstellation = null
-                                        showSearchSheet = false
-                                    }
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text("太阳 · Sun", fontWeight = FontWeight.Bold, color = Color.White)
-                                        Text("${AstronomyEngine.compassLabel(s.azimuthDeg)} ${"%.0f°".format(s.azimuthDeg)} · $altStatus", fontSize = 12.sp, color = Color(0xFFFFD54F))
-                                    }
-                                    Icon(Icons.Default.MyLocation, contentDescription = null, tint = Color(0xFFFFD54F))
-                                }
+                            FinderRow("太阳 · 请勿直视", skyScene.sunState.enu, Icons.Default.WbSunny) {
+                                guideSolarBody = "SUN"
+                                guideConstellation = null
+                                showSearchSheet = false
                             }
                         }
-                        items(StarCatalog.constellations) { c ->
-                            Surface(
-                                color = Color(0xFF152242),
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        guideSolarBody = null
-                                        guideConstellation = c
-                                        selectedSolarBody = null
-                                        selectedConstellation = c
-                                        selectedStar = null
-                                        showSearchSheet = false
-                                    }
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text("${c.nameZh} · ${c.nameLatin}", fontWeight = FontWeight.Bold, color = Color.White)
-                                        Text(c.season, fontSize = 12.sp, color = accentColor)
-                                    }
-                                    Icon(Icons.Default.MyLocation, contentDescription = null, tint = highlightLineColor)
-                                }
+                        items(StarCatalog.constellations, key = { it.id }) { c ->
+                            FinderRow("${c.nameZh} · ${c.nameLatin}", centerOf(c), Icons.Default.AutoAwesome, c.season) {
+                                guideSolarBody = null
+                                guideConstellation = c
+                                showSearchSheet = false
                             }
                         }
                     }
@@ -1127,7 +956,6 @@ fun ArSkyScreen(
             }
         }
 
-        // ==================== 7. Observer Location Switcher Modal Sheet ====================
         if (showLocationSheet) {
             val presetCities = remember {
                 listOf(
@@ -1142,35 +970,30 @@ fun ArSkyScreen(
             }
             ModalBottomSheet(
                 onDismissRequest = { showLocationSheet = false },
-                containerColor = Color(0xFF0C152B),
-                contentColor = Color.White
+                containerColor = colors.surface, contentColor = colors.onSurface
             ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp)
-                        .padding(bottom = 28.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                LazyColumn(
+                    contentPadding = PaddingValues(start = 18.dp, end = 18.dp, bottom = 20.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Text("当前观测点：${observerLocation.label}", fontWeight = FontWeight.Bold, fontSize = 17.sp, color = accentColor)
-                    Text("可根据 GPS 定位或切换不同纬度城市查看当地实时星空：", fontSize = 13.sp, color = Color.White.copy(alpha = 0.75f))
-                    presetCities.forEach { loc ->
-                        Surface(
-                            color = Color(0xFF152242),
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    onSelectObserverLocation(loc)
-                                    showLocationSheet = false
-                                }
-                        ) {
-                            Text(
-                                text = loc.label,
-                                modifier = Modifier.padding(14.dp),
-                                color = Color.White,
-                                fontWeight = FontWeight.Medium
-                            )
+                    item {
+                        Text("观测地点", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                        Text(observerLocation.label, color = colors.primary, style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.padding(top = 8.dp))
+                        Text(locationStatus, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.padding(vertical = 6.dp))
+                    }
+                    item {
+                        LocationRow("自动定位", !isManualLocation, Icons.Default.MyLocation) {
+                            onUseAutomaticLocation()
+                        }
+                    }
+                    items(presetCities) { loc ->
+                        val selected = isManualLocation && loc.latitudeDeg == observerLocation.latitudeDeg &&
+                            loc.longitudeDeg == observerLocation.longitudeDeg
+                        LocationRow(loc.label, selected, Icons.Default.LocationOn) {
+                            onSelectObserverLocation(loc)
+                            showLocationSheet = false
                         }
                     }
                 }
@@ -1180,31 +1003,55 @@ fun ArSkyScreen(
 }
 
 @Composable
-private fun HudChip(
-    label: String,
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    active: Boolean,
-    accent: Color,
-    onClick: () -> Unit
-) {
+private fun LocationRow(label: String, selected: Boolean, icon: ImageVector, onClick: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Surface(onClick = onClick, shape = RoundedCornerShape(14.dp),
+        color = if (selected) colors.primaryContainer else colors.surfaceContainer) {
+        Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Icon(icon, null, Modifier.size(18.dp), tint = if (selected) colors.primary else colors.onSurfaceVariant)
+            Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+            if (selected) Icon(Icons.Default.Check, "当前选择", Modifier.size(18.dp), tint = colors.primary)
+        }
+    }
+}
+
+@Composable
+private fun FinderRow(label: String, target: Vec3, icon: ImageVector, season: String = "", onClick: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val (az, alt) = AstronomyEngine.enuToAzAlt(target)
+    val visible = target.z >= 0
+    Surface(onClick = onClick, enabled = visible, color = colors.surfaceContainer, shape = RoundedCornerShape(14.dp)) {
+        Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Icon(icon, null, Modifier.size(20.dp), tint = if (visible) colors.secondary else colors.outline)
+            Column(Modifier.weight(1f)) {
+                Text(label, color = if (visible) colors.onSurface else colors.onSurfaceVariant,
+                    style = MaterialTheme.typography.titleSmall)
+                val altitude = if (visible) "仰角 %+.1f°".format(alt) else "地平线下 %.1f°".format(-alt)
+                val suffix = if (season.isBlank()) "" else " · $season"
+                Text("${AstronomyEngine.compassLabel(az)} %.0f° · $altitude$suffix".format(az),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (visible) colors.primary else colors.onSurfaceVariant)
+            }
+            if (visible) Icon(Icons.Default.ChevronRight, "开始引导", tint = colors.onSurfaceVariant)
+        }
+    }
+}
+
+@Composable
+private fun HudChip(label: String, icon: ImageVector, active: Boolean, onClick: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
     Surface(
-        color = if (active) accent.copy(alpha = 0.22f) else Color(0xAA0B1328),
-        shape = CircleShape,
-        border = BorderStroke(1.dp, if (active) accent else Color.White.copy(alpha = 0.22f)),
-        modifier = Modifier.clickable(onClick = onClick)
+        onClick = onClick, shape = CircleShape,
+        color = if (active) colors.primaryContainer.copy(alpha = 0.94f) else colors.surface.copy(alpha = 0.94f),
+        contentColor = if (active) colors.onPrimaryContainer else colors.onSurfaceVariant,
+        border = BorderStroke(1.dp, if (active) colors.primary.copy(alpha = 0.3f) else colors.outlineVariant)
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            Icon(icon, contentDescription = null, tint = if (active) accent else Color.White.copy(alpha = 0.7f), modifier = Modifier.size(14.dp))
-            Text(
-                text = label,
-                fontSize = 11.sp,
-                color = if (active) Color.White else Color.White.copy(alpha = 0.75f),
-                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal
-            )
+        Row(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            Icon(icon, null, Modifier.size(15.dp))
+            Text(label, style = MaterialTheme.typography.labelMedium)
         }
     }
 }

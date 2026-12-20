@@ -1,25 +1,28 @@
 package com.starlens.ar
 
 import android.Manifest
+import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.net.Uri
 import android.os.Bundle
-import android.widget.Toast
+import android.provider.Settings
+import androidx.activity.SystemBarStyle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ImageSearch
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -31,7 +34,9 @@ import com.starlens.ar.ui.theme.StarLensTheme
 import com.starlens.ar.update.AppUpdateDialog
 import com.starlens.ar.update.GitHubAutoUpdater
 import com.starlens.ar.update.UpdateCheckOutcome
-import kotlinx.coroutines.launch
+import androidx.lifecycle.compose.LifecycleResumeEffect
+import com.starlens.ar.update.UpdateChecks
+import kotlinx.coroutines.delay
 
 private enum class MainTab {
     AR_CAMERA,
@@ -44,16 +49,23 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+        )
         skySensorController = SkySensorController(this)
 
         setContent {
-            var nightRedMode by remember { mutableStateOf(false) }
+            val prefs = remember { getSharedPreferences("appearance", MODE_PRIVATE) }
+            var nightRedMode by remember { mutableStateOf(prefs.getBoolean("nightRed", false)) }
             StarLensTheme(nightRedMode = nightRedMode) {
                 StarLensAppRoot(
                     sensorController = skySensorController,
                     nightRedMode = nightRedMode,
-                    onToggleNightRedMode = { nightRedMode = !nightRedMode }
+                    onToggleNightRedMode = {
+                        nightRedMode = !nightRedMode
+                        prefs.edit().putBoolean("nightRed", nightRedMode).apply()
+                    }
                 )
             }
         }
@@ -80,183 +92,191 @@ private fun StarLensAppRoot(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    val sensorAttitude by sensorController.attitude.collectAsState()
-    val hasSensorHardware by sensorController.hasSensorHardware.collectAsState()
-    val observerLocation by sensorController.observerLocation.collectAsState()
-
-    var currentTab by remember { mutableStateOf(MainTab.AR_CAMERA) }
+    var currentTab by rememberSaveable { mutableStateOf(MainTab.AR_CAMERA) }
     var capturedBitmapForSolve by remember { mutableStateOf<Bitmap?>(null) }
+    val checks = remember(scope) {
+        UpdateChecks(scope) { GitHubAutoUpdater.checkForUpdate(context.applicationContext) }
+    }
+    val updateState by checks.state.collectAsState()
+    val onCheck = remember(checks) { { checks.request(manual = true) } }
+    val manualLocation by sensorController.isManualLocation.collectAsState()
 
-    // GitHub Auto-Update state
-    var availableUpdate by remember { mutableStateOf<UpdateCheckOutcome.UpdateAvailable?>(null) }
-    var isCheckingUpdate by remember { mutableStateOf(false) }
+    fun granted(permission: String) =
+        ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
 
-    fun triggerUpdateCheck(manual: Boolean) {
-        if (isCheckingUpdate) return
-        scope.launch {
-            isCheckingUpdate = true
-            if (manual) {
-                Toast.makeText(context, "正在检查 GitHub 最新版本...", Toast.LENGTH_SHORT).show()
-            }
-            when (val outcome = GitHubAutoUpdater.checkForUpdate(context)) {
-                is UpdateCheckOutcome.UpdateAvailable -> {
-                    availableUpdate = outcome
-                }
-                is UpdateCheckOutcome.UpToDate -> {
-                    if (manual) {
-                        Toast.makeText(context, "当前已是最新版本 (v${outcome.currentVersion})", Toast.LENGTH_SHORT).show()
-                    }
-                }
-                is UpdateCheckOutcome.Error -> {
-                    if (manual) {
-                        Toast.makeText(context, outcome.message, Toast.LENGTH_LONG).show()
-                    }
-                }
-            }
-            isCheckingUpdate = false
+    var cameraGranted by remember { mutableStateOf(granted(Manifest.permission.CAMERA)) }
+    LifecycleResumeEffect(Unit) {
+        cameraGranted = granted(Manifest.permission.CAMERA)
+        onPauseOrDispose { }
+    }
+    val locationPermissions = arrayOf(
+        Manifest.permission.ACCESS_COARSE_LOCATION,
+        Manifest.permission.ACCESS_FINE_LOCATION
+    )
+    val permissionPrefs = remember { context.getSharedPreferences("permissions", Context.MODE_PRIVATE) }
+    var explicitRequest by rememberSaveable { mutableStateOf(false) }
+    var deniedPermission by remember { mutableStateOf<String?>(null) }
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        cameraGranted = granted(Manifest.permission.CAMERA)
+        if (locationPermissions.any { results[it] == true }) {
+            sensorController.refreshLocationIfPermitted()
         }
+        if (explicitRequest && results.isNotEmpty() && results.values.none { it }) {
+            deniedPermission = if (Manifest.permission.CAMERA in results) "相机" else "位置"
+        }
+        explicitRequest = false
     }
 
-    var cameraGranted by remember {
-        mutableStateOf(
-            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
-                PackageManager.PERMISSION_GRANTED
+    LaunchedEffect(Unit) {
+        checks.request(manual = false)
+        if (permissionPrefs.getBoolean("askedOnStart", false)) return@LaunchedEffect
+        val permissions = buildList {
+            if (!cameraGranted) add(Manifest.permission.CAMERA)
+            if (!manualLocation && locationPermissions.none(::granted)) addAll(locationPermissions)
+        }
+        permissionPrefs.edit().putBoolean("askedOnStart", true).apply()
+        if (permissions.isNotEmpty()) permissionLauncher.launch(permissions.toTypedArray())
+    }
+
+    fun requestPermission(permissions: Array<String>) {
+        explicitRequest = true
+        permissionLauncher.launch(permissions)
+    }
+
+    deniedPermission?.let { name ->
+        AlertDialog(
+            onDismissRequest = { deniedPermission = null },
+            title = { Text("未开启${name}权限") },
+            text = { Text("仍可使用模拟星图和手动选城。需要时可在系统设置中允许访问$name。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    deniedPermission = null
+                    val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
+                    if (intent.resolveActivity(context.packageManager) != null) context.startActivity(intent)
+                }) { Text("打开设置") }
+            },
+            dismissButton = { TextButton(onClick = { deniedPermission = null }) { Text("暂不开启") } }
         )
     }
 
-    val permissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestMultiplePermissions()
-    ) { results ->
-        cameraGranted = results[Manifest.permission.CAMERA] == true ||
-            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
-            PackageManager.PERMISSION_GRANTED
-        if (results[Manifest.permission.ACCESS_COARSE_LOCATION] == true ||
-            results[Manifest.permission.ACCESS_FINE_LOCATION] == true
-        ) {
-            sensorController.refreshLocationIfPermitted()
-        }
-    }
-
-    // Startup: request camera/location permissions & silently check GitHub Releases for app updates!
-    LaunchedEffect(Unit) {
-        val permsToAsk = buildList {
-            if (!cameraGranted) add(Manifest.permission.CAMERA)
-            if (ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) !=
-                PackageManager.PERMISSION_GRANTED
-            ) {
-                add(Manifest.permission.ACCESS_COARSE_LOCATION)
-                add(Manifest.permission.ACCESS_FINE_LOCATION)
-            }
-        }
-        if (permsToAsk.isNotEmpty()) {
-            permissionLauncher.launch(permsToAsk.toTypedArray())
-        } else {
-            sensorController.refreshLocationIfPermitted()
-        }
-
-        // Silent automatic GitHub update check on launch
-        triggerUpdateCheck(manual = false)
-    }
-
-    val navBg = if (nightRedMode) Color(0xF0140204) else Color(0xEB070E1F)
-    val accent = if (nightRedMode) Color(0xFFFF5252) else Color(0xFF64D2FF)
-
+    val colors = MaterialTheme.colorScheme
     Scaffold(
-        containerColor = Color(0xFF050914),
+        containerColor = colors.background,
+        snackbarHost = {
+            val result = updateState.result
+            val notice = Modifier.padding(horizontal = 12.dp)
+                .padding(bottom = if (currentTab == MainTab.AR_CAMERA) 74.dp else 12.dp)
+            if (updateState.running && updateState.manual) {
+                Snackbar(modifier = notice, shape = MaterialTheme.shapes.medium) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(12.dp))
+                        Text("正在检查 GitHub 上的最新版本…")
+                    }
+                }
+            } else if (result is UpdateCheckOutcome.UpToDate || result is UpdateCheckOutcome.Error) {
+                LaunchedEffect(result) {
+                    delay(if (result is UpdateCheckOutcome.Error) 8000L else 3500L)
+                    checks.dismiss()
+                }
+                Snackbar(
+                    modifier = notice,
+                    shape = MaterialTheme.shapes.medium,
+                    action = {
+                        if (result is UpdateCheckOutcome.Error) {
+                            TextButton(onClick = onCheck) { Text("重试") }
+                        }
+                    }
+                ) {
+                    Text(when (result) {
+                        is UpdateCheckOutcome.UpToDate -> "当前已是最新版本  v${result.currentVersion}"
+                        is UpdateCheckOutcome.Error -> result.message
+                        else -> ""
+                    })
+                }
+            }
+        },
         bottomBar = {
-            NavigationBar(
-                containerColor = navBg,
-                tonalElevation = 0.dp
-            ) {
-                NavigationBarItem(
-                    selected = currentTab == MainTab.AR_CAMERA,
-                    onClick = { currentTab = MainTab.AR_CAMERA },
-                    icon = { Icon(Icons.Default.Public, contentDescription = "实景星空 AR") },
-                    label = { Text("实景星空", fontWeight = FontWeight.Medium) },
-                    colors = NavigationBarItemDefaults.colors(
-                        selectedIconColor = Color(0xFF041424),
-                        selectedTextColor = accent,
-                        indicatorColor = accent,
-                        unselectedIconColor = Color.White.copy(alpha = 0.65f),
-                        unselectedTextColor = Color.White.copy(alpha = 0.65f)
-                    )
-                )
-                NavigationBarItem(
-                    selected = currentTab == MainTab.PHOTO_RECOGNITION,
-                    onClick = { currentTab = MainTab.PHOTO_RECOGNITION },
-                    icon = { Icon(Icons.Default.ImageSearch, contentDescription = "照片识星") },
-                    label = { Text("照片识星", fontWeight = FontWeight.Medium) },
-                    colors = NavigationBarItemDefaults.colors(
-                        selectedIconColor = Color(0xFF041424),
-                        selectedTextColor = accent,
-                        indicatorColor = accent,
-                        unselectedIconColor = Color.White.copy(alpha = 0.65f),
-                        unselectedTextColor = Color.White.copy(alpha = 0.65f)
-                    )
-                )
+            Column {
+                HorizontalDivider(color = colors.outlineVariant)
+                NavigationBar(containerColor = colors.surface, tonalElevation = 0.dp) {
+                    MainTab.entries.forEach { tab ->
+                        val ar = tab == MainTab.AR_CAMERA
+                        NavigationBarItem(
+                            selected = currentTab == tab,
+                            onClick = { currentTab = tab },
+                            icon = {
+                                Icon(if (ar) Icons.Default.Public else Icons.Default.ImageSearch, null)
+                            },
+                            label = {
+                                Text(if (ar) "实景星空" else "照片识星", fontWeight = FontWeight.Medium)
+                            },
+                            colors = NavigationBarItemDefaults.colors(
+                                selectedIconColor = colors.primary,
+                                selectedTextColor = colors.primary,
+                                indicatorColor = colors.primaryContainer,
+                                unselectedIconColor = colors.onSurfaceVariant,
+                                unselectedTextColor = colors.onSurfaceVariant
+                            )
+                        )
+                    }
+                }
             }
         }
     ) { innerPadding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(bottom = innerPadding.calculateBottomPadding())
-        ) {
+        Box(Modifier.fillMaxSize().padding(bottom = innerPadding.calculateBottomPadding())) {
             when (currentTab) {
                 MainTab.AR_CAMERA -> {
+                    val sensorAttitude by sensorController.attitude.collectAsState()
+                    val hasSensorHardware by sensorController.hasSensorHardware.collectAsState()
+                    val observerLocation by sensorController.observerLocation.collectAsState()
+                    val sensorStatus by sensorController.sensorStatus.collectAsState()
+                    val locationStatus by sensorController.locationStatus.collectAsState()
                     ArSkyScreen(
                         sensorAttitude = sensorAttitude,
                         hasSensorHardware = hasSensorHardware,
                         observerLocation = observerLocation,
+                        isManualLocation = manualLocation,
+                        sensorStatus = sensorStatus,
+                        locationStatus = locationStatus,
                         cameraPermissionGranted = cameraGranted,
                         nightRedMode = nightRedMode,
                         onRequestCameraPermission = {
-                            permissionLauncher.launch(
-                                arrayOf(
-                                    Manifest.permission.CAMERA,
-                                    Manifest.permission.ACCESS_COARSE_LOCATION
-                                )
-                            )
+                            requestPermission(arrayOf(Manifest.permission.CAMERA))
                         },
                         onToggleNightRedMode = onToggleNightRedMode,
-                        onSelectObserverLocation = { loc ->
-                            sensorController.setCustomObserverLocation(loc)
+                        onSelectObserverLocation = sensorController::setCustomObserverLocation,
+                        onUseAutomaticLocation = {
+                            sensorController.useAutomaticLocation()
+                            if (locationPermissions.none(::granted)) requestPermission(locationPermissions)
                         },
                         onCapturedPhotoForSolve = { bmp ->
                             capturedBitmapForSolve = bmp
                             currentTab = MainTab.PHOTO_RECOGNITION
                         },
-                        onNavigateToPhotoRecognition = {
-                            currentTab = MainTab.PHOTO_RECOGNITION
-                        },
-                        onManualCheckUpdate = {
-                            triggerUpdateCheck(manual = true)
-                        }
+                        onNavigateToPhotoRecognition = { currentTab = MainTab.PHOTO_RECOGNITION },
+                        onManualCheckUpdate = onCheck
                     )
                 }
-
-                MainTab.PHOTO_RECOGNITION -> {
-                    PhotoRecognitionScreen(
-                        incomingCapturedBitmap = capturedBitmapForSolve,
-                        onConsumedIncomingBitmap = { capturedBitmapForSolve = null },
-                        nightRedMode = nightRedMode,
-                        onBackToArCamera = { currentTab = MainTab.AR_CAMERA },
-                        onManualCheckUpdate = {
-                            triggerUpdateCheck(manual = true)
-                        }
-                    )
-                }
+                MainTab.PHOTO_RECOGNITION -> PhotoRecognitionScreen(
+                    incomingCapturedBitmap = capturedBitmapForSolve,
+                    onConsumedIncomingBitmap = { capturedBitmapForSolve = null },
+                    nightRedMode = nightRedMode,
+                    onBackToArCamera = { currentTab = MainTab.AR_CAMERA },
+                    onManualCheckUpdate = onCheck
+                )
             }
         }
     }
 
-    // Show auto-update dialog whenever a newer GitHub release is detected!
-    availableUpdate?.let { upd ->
+    (updateState.result as? UpdateCheckOutcome.UpdateAvailable)?.let { update ->
         AppUpdateDialog(
-            currentVersion = upd.currentVersion,
-            release = upd.release,
-            accentColor = accent,
-            onDismiss = { availableUpdate = null }
+            currentVersion = update.currentVersion,
+            release = update.release,
+            accentColor = colors.primary,
+            onDismiss = checks::dismiss
         )
     }
 }

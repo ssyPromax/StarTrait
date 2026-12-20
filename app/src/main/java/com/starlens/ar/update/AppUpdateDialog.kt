@@ -20,6 +20,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -37,6 +38,7 @@ fun AppUpdateDialog(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
+    val colors = MaterialTheme.colorScheme
 
     var isDownloading by remember { mutableStateOf(false) }
     var downloadedBytes by remember { mutableLongStateOf(0L) }
@@ -45,14 +47,22 @@ fun AppUpdateDialog(
     var waitingForInstallPermission by remember { mutableStateOf(false) }
     var errorText by remember { mutableStateOf<String?>(null) }
 
-    // Automatically resume APK installation as soon as the user returns from "Allow from this source" Settings!
+    fun startInstaller(apk: File) {
+        errorText = null
+        waitingForInstallPermission = try {
+            !GitHubAutoUpdater.installApk(context, apk)
+        } catch (_: Exception) {
+            errorText = "无法打开安装器，请检查安装权限或使用浏览器下载"
+            false
+        }
+    }
+
     DisposableEffect(lifecycleOwner, waitingForInstallPermission, downloadedApkFile) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME && waitingForInstallPermission) {
                 val apk = downloadedApkFile
                 if (apk != null && GitHubAutoUpdater.canInstallPackages(context)) {
-                    waitingForInstallPermission = false
-                    GitHubAutoUpdater.installApk(context, apk)
+                    startInstaller(apk)
                 }
             }
         }
@@ -62,9 +72,9 @@ fun AppUpdateDialog(
 
     AlertDialog(
         onDismissRequest = { if (!isDownloading) onDismiss() },
-        containerColor = Color(0xFF0C162D),
-        titleContentColor = Color.White,
-        textContentColor = Color.White,
+        containerColor = colors.surfaceContainer,
+        titleContentColor = colors.onSurface,
+        textContentColor = colors.onSurface,
         shape = RoundedCornerShape(22.dp),
         icon = {
             Icon(
@@ -98,9 +108,9 @@ fun AppUpdateDialog(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Surface(
-                    color = Color(0xFF070E1E),
+                    color = colors.background,
                     shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.1f)),
+                    border = BorderStroke(1.dp, colors.outlineVariant),
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = 80.dp, max = 210.dp)
@@ -113,7 +123,7 @@ fun AppUpdateDialog(
                         Text(
                             text = release.releaseNotes,
                             fontSize = 13.sp,
-                            color = Color.White.copy(alpha = 0.88f),
+                            color = colors.onSurfaceVariant,
                             lineHeight = 19.sp
                         )
                     }
@@ -129,7 +139,7 @@ fun AppUpdateDialog(
                             LinearProgressIndicator(
                                 progress = { progress },
                                 color = accentColor,
-                                trackColor = Color.White.copy(alpha = 0.15f),
+                                trackColor = colors.outlineVariant,
                                 modifier = Modifier.fillMaxWidth()
                             )
                             Text(
@@ -140,7 +150,7 @@ fun AppUpdateDialog(
                         } else {
                             LinearProgressIndicator(
                                 color = accentColor,
-                                trackColor = Color.White.copy(alpha = 0.15f),
+                                trackColor = colors.outlineVariant,
                                 modifier = Modifier.fillMaxWidth()
                             )
                             Text(
@@ -156,28 +166,28 @@ fun AppUpdateDialog(
                     Text(
                         text = "更新包已下载完成！请在系统设置中开启【允许安装未知应用】权限，返回后将自动启动安装。",
                         fontSize = 12.sp,
-                        color = Color(0xFFFFD573)
+                        color = colors.secondary
                     )
                 }
 
                 errorText?.let { err ->
                     Text(
-                        text = "$err（您也可点击下方【浏览器下载】直接获取安装包）",
+                        text = err,
                         fontSize = 12.sp,
-                        color = Color(0xFFFF8A80)
+                        color = colors.error
                     )
                 }
 
                 OutlinedButton(
                     onClick = { GitHubAutoUpdater.openInBrowser(context, release.apkDownloadUrl ?: release.htmlUrl) },
-                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.25f)),
+                    border = BorderStroke(1.dp, colors.outline),
                     shape = RoundedCornerShape(10.dp),
                     modifier = Modifier.fillMaxWidth(),
                     contentPadding = PaddingValues(vertical = 8.dp)
                 ) {
-                    Icon(Icons.Default.OpenInBrowser, contentDescription = null, tint = Color.White.copy(alpha = 0.8f), modifier = Modifier.size(16.dp))
+                    Icon(Icons.Default.OpenInBrowser, contentDescription = null, tint = colors.onSurfaceVariant, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("通过系统浏览器从 GitHub 下载", color = Color.White.copy(alpha = 0.85f), fontSize = 12.sp)
+                    Text("通过系统浏览器从 GitHub 下载", color = colors.onSurfaceVariant, fontSize = 12.sp)
                 }
             }
         },
@@ -187,25 +197,24 @@ fun AppUpdateDialog(
                 onClick = {
                     val readyFile = downloadedApkFile
                     if (readyFile != null && readyFile.exists()) {
-                        val started = GitHubAutoUpdater.installApk(context, readyFile)
-                        waitingForInstallPermission = !started
+                        startInstaller(readyFile)
                     } else if (release.apkDownloadUrl != null) {
                         scope.launch {
                             isDownloading = true
                             errorText = null
-                            runCatching {
-                                GitHubAutoUpdater.downloadReleaseApk(context, release) { dl, tot ->
+                            try {
+                                val file = GitHubAutoUpdater.downloadReleaseApk(context, release) { dl, tot ->
                                     downloadedBytes = dl
                                     if (tot > 0L) totalBytes = tot
                                 }
-                            }.onSuccess { file ->
-                                isDownloading = false
                                 downloadedApkFile = file
-                                val started = GitHubAutoUpdater.installApk(context, file)
-                                waitingForInstallPermission = !started
-                            }.onFailure { e ->
-                                isDownloading = false
+                                startInstaller(file)
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (e: Exception) {
                                 errorText = e.message ?: "下载失败"
+                            } finally {
+                                isDownloading = false
                             }
                         }
                     } else {
@@ -214,14 +223,15 @@ fun AppUpdateDialog(
                 },
                 colors = ButtonDefaults.buttonColors(
                     containerColor = accentColor,
-                    contentColor = Color(0xFF041424)
+                    contentColor = colors.onPrimary
                 ),
                 shape = RoundedCornerShape(12.dp)
             ) {
                 val btnLabel = when {
                     isDownloading -> "下载中..."
                     downloadedApkFile != null -> "立即安装"
-                    else -> "立即下载并更新"
+                    release.apkDownloadUrl == null -> "查看发布页"
+                    else -> "下载并更新"
                 }
                 Text(btnLabel, fontWeight = FontWeight.Bold)
             }
@@ -229,7 +239,7 @@ fun AppUpdateDialog(
         dismissButton = {
             if (!isDownloading) {
                 TextButton(onClick = onDismiss) {
-                    Text("稍后再说", color = Color.White.copy(alpha = 0.72f))
+                    Text("稍后再说", color = colors.onSurfaceVariant)
                 }
             }
         }

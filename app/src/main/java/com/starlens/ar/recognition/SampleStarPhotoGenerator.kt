@@ -81,13 +81,15 @@ object SampleStarPhotoGenerator {
     fun renderRawSkyPixels(
         preset: SamplePreset,
         width: Int = 900,
-        height: Int = 1125
+        height: Int = 1125,
+        checkActive: () -> Unit = {}
     ): IntArray {
         val pixels = IntArray(width * height)
         val rng = Random(preset.id.hashCode())
 
         // 1. Night sky background gradient + subtle horizon atmospheric glow + sensor read noise
         for (y in 0 until height) {
+            if (y % 32 == 0) checkActive()
             val v = y.toFloat() / height
             val baseR = 6f + 16f * v * v
             val baseG = 10f + 22f * v * v
@@ -137,6 +139,7 @@ object SampleStarPhotoGenerator {
 
         // 4. Project real Tycho-2 stars inside camera cone (down to Vmag 7.2 for narrow FOV, 5.8 for wide FOV)
         val sampleMagDepth = if (preset.horizontalFovDeg < 22.0) 7.6f else 5.8f
+        checkActive()
         val coneStars = Tycho2Catalog.queryCone(
             centerJ2000 = forward,
             radiusDeg = preset.horizontalFovDeg * 0.80,
@@ -164,8 +167,14 @@ object SampleStarPhotoGenerator {
         return pixels
     }
 
-    fun renderSampleBitmap(preset: SamplePreset, width: Int = 900, height: Int = 1125): Bitmap {
-        val pixels = renderRawSkyPixels(preset, width, height)
+    fun renderSampleBitmap(
+        preset: SamplePreset,
+        width: Int = 900,
+        height: Int = 1125,
+        checkActive: () -> Unit = {}
+    ): Bitmap {
+        val pixels = renderRawSkyPixels(preset, width, height, checkActive)
+        checkActive()
         return Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888)
     }
 

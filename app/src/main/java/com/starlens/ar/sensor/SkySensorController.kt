@@ -1,6 +1,15 @@
 package com.starlens.ar.sensor
 
+import android.Manifest
 import android.annotation.SuppressLint
+import android.content.pm.PackageManager
+import android.hardware.GeomagneticField
+import android.location.Location
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import androidx.core.location.LocationListenerCompat
+import kotlin.math.abs
 import android.content.Context
 import android.hardware.Sensor
 import android.hardware.SensorEvent
@@ -37,10 +46,27 @@ class SkySensorController(context: Context) : SensorEventListener {
     )
     val hasSensorHardware: StateFlow<Boolean> = _hasSensorHardware.asStateFlow()
 
-    private val _observerLocation = MutableStateFlow(
-        ObserverLocation(39.9042, 116.4074, "北京 (默认经纬度)")
+    private val preferences = appContext.getSharedPreferences("observer", Context.MODE_PRIVATE)
+    private val savedCity = ObserverPolicy.storedCity(
+        preferences.getString("latitude", null), preferences.getString("longitude", null),
+        preferences.getString("label", null)
     )
-    val observerLocation: StateFlow<ObserverLocation> = _observerLocation.asStateFlow()
+    private val fallback = ObserverLocation(39.9042, 116.4074, "北京 · 默认观测点")
+    private val _observerLocation = MutableStateFlow(savedCity ?: fallback)
+    val observerLocation = _observerLocation.asStateFlow()
+    private val _isManualLocation = MutableStateFlow(savedCity != null)
+    val isManualLocation = _isManualLocation.asStateFlow()
+    private val _locationStatus = MutableStateFlow(if (savedCity != null) MANUAL else "等待定位")
+    val locationStatus = _locationStatus.asStateFlow()
+    private val _sensorStatus = MutableStateFlow("等待方向数据")
+    val sensorStatus = _sensorStatus.asStateFlow()
+
+    private val locations = appContext.getSystemService(Context.LOCATION_SERVICE) as LocationManager
+    private val handler = Handler(Looper.getMainLooper())
+    private var listener: LocationListenerCompat? = null
+    private var requestId = 0L
+    private var started = false
+    private var north = trueNorthAt(_observerLocation.value)
 
     private val rotMatrix = FloatArray(9)
     private val accelValues = FloatArray(3)
@@ -53,6 +79,12 @@ class SkySensorController(context: Context) : SensorEventListener {
     private val smoothingAlpha = 0.18 // Smooths compass jitter while keeping responsive AR tracking
 
     fun start() {
+        started = true
+        hasAccel = false
+        hasMag = false
+        smoothedForward = null
+        smoothedRight = null
+        north = trueNorthAt(_observerLocation.value)
         if (rotationSensor != null) {
             sensorManager.registerListener(this, rotationSensor, SensorManager.SENSOR_DELAY_GAME)
         } else if (accelSensor != null && magSensor != null) {
@@ -62,41 +94,117 @@ class SkySensorController(context: Context) : SensorEventListener {
     }
 
     fun stop() {
+        started = false
         sensorManager.unregisterListener(this)
+        cancelLocation()
+    }
+
+    private fun trueNorthAt(point: ObserverLocation): TrueNorth {
+        val field = GeomagneticField(
+            point.latitudeDeg.toFloat(), point.longitudeDeg.toFloat(), 0f, System.currentTimeMillis()
+        )
+        return TrueNorth(field.declination.toDouble())
+    }
+
+    private fun observeFrom(point: ObserverLocation, status: String) {
+        if (_observerLocation.value != point) {
+            north = trueNorthAt(point)
+            smoothedForward = null
+            smoothedRight = null
+            _observerLocation.value = point
+        }
+        _locationStatus.value = status
+    }
+
+    private fun cancelLocation() {
+        requestId++
+        handler.removeCallbacksAndMessages(null)
+        listener?.let { runCatching { locations.removeUpdates(it) } }
+        listener = null
+    }
+
+    private fun acceptLocation(fix: Location, id: Long): Boolean {
+        val age = SystemClock.elapsedRealtime() - fix.elapsedRealtimeNanos / 1_000_000L
+        if (!ObserverPolicy.acceptsFix(_isManualLocation.value, id, requestId, age)) return false
+        val lat = fix.latitude
+        val lon = fix.longitude
+        if (lat !in -90.0..90.0 || lon !in -180.0..180.0) return false
+        val latitude = "%.2f°".format(abs(lat)) + if (lat >= 0) "N" else "S"
+        val longitude = "%.2f°".format(abs(lon)) + if (lon >= 0) "E" else "W"
+        cancelLocation()
+        observeFrom(ObserverLocation(lat, lon, "自动定位 ($latitude, $longitude)"), "使用最近获取的设备位置")
+        handler.postDelayed(::refreshLocationIfPermitted, ObserverPolicy.MAX_AGE_MS - age + 1000L)
+        return true
     }
 
     @SuppressLint("MissingPermission")
     fun refreshLocationIfPermitted() {
-        try {
-            val lm = appContext.getSystemService(Context.LOCATION_SERVICE) as LocationManager
-            val providers = listOf(
-                LocationManager.GPS_PROVIDER,
-                LocationManager.NETWORK_PROVIDER,
-                LocationManager.PASSIVE_PROVIDER
-            )
-            for (provider in providers) {
-                val loc = runCatching { lm.getLastKnownLocation(provider) }.getOrNull()
-                if (loc != null) {
-                    val latStr = if (loc.latitude >= 0) "%.2f°N".format(loc.latitude) else "%.2f°S".format(-loc.latitude)
-                    val lonStr = if (loc.longitude >= 0) "%.2f°E".format(loc.longitude) else "%.2f°W".format(-loc.longitude)
-                    _observerLocation.value = ObserverLocation(
-                        latitudeDeg = loc.latitude,
-                        longitudeDeg = loc.longitude,
-                        label = "GPS 定位 ($latStr, $lonStr)"
-                    )
-                    break
-                }
-            }
-        } catch (_: Exception) {
-            // Keep default observer location if unavailable
+        if (!started || _isManualLocation.value) return
+        cancelLocation()
+        val fine = appContext.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        if (!fine && appContext.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            observeFrom(fallback, "未授权定位，可点自动定位重试或手动选择城市")
+            return
         }
+        val providers = buildList {
+            if (fine) add(LocationManager.GPS_PROVIDER)
+            add(LocationManager.NETWORK_PROVIDER)
+        }.filter { runCatching { locations.isProviderEnabled(it) }.getOrDefault(false) }
+        if (providers.isEmpty()) {
+            observeFrom(fallback, "定位服务不可用，请检查系统定位设置或手动选择城市")
+            return
+        }
+        val id = requestId
+        val recent = (providers + LocationManager.PASSIVE_PROVIDER)
+            .mapNotNull { runCatching { locations.getLastKnownLocation(it) }.getOrNull() }
+            .maxByOrNull { it.elapsedRealtimeNanos }
+        if (recent != null && acceptLocation(recent, id)) return
+
+        observeFrom(fallback, "正在获取位置，暂用北京观测点")
+        val callback = object : LocationListenerCompat {
+            override fun onLocationChanged(location: Location) {
+                acceptLocation(location, id)
+            }
+        }
+        listener = callback
+        for (provider in providers) {
+            runCatching { locations.requestLocationUpdates(provider, 1000L, 0f, callback, Looper.getMainLooper()) }
+        }
+        handler.postDelayed({
+            if (requestId == id) {
+                cancelLocation()
+                _locationStatus.value = "暂未获得有效位置，可点自动定位重试或手动选择城市"
+            }
+        }, 20_000L)
     }
 
     fun setCustomObserverLocation(location: ObserverLocation) {
-        _observerLocation.value = location
+        cancelLocation()
+        _isManualLocation.value = true
+        preferences.edit()
+            .putString("latitude", location.latitudeDeg.toString())
+            .putString("longitude", location.longitudeDeg.toString())
+            .putString("label", location.label)
+            .apply()
+        observeFrom(location, MANUAL)
+    }
+
+    fun useAutomaticLocation() {
+        preferences.edit().clear().apply()
+        _isManualLocation.value = false
+        refreshLocationIfPermitted()
     }
 
     override fun onSensorChanged(event: SensorEvent) {
+        if (event.sensor == rotationSensor || event.sensor == magSensor) {
+            val errorRad = if (event.sensor == rotationSensor) event.values.getOrNull(4) else null
+            _sensorStatus.value = when {
+                event.accuracy <= SensorManager.SENSOR_STATUS_ACCURACY_LOW -> "请画 8 字校准"
+                errorRad != null && errorRad > 0.26f -> "方向误差较大"
+                event.accuracy == SensorManager.SENSOR_STATUS_ACCURACY_MEDIUM -> "真北 · 一般"
+                else -> "真北 · 良好"
+            }
+        }
         when (event.sensor.type) {
             Sensor.TYPE_ROTATION_VECTOR,
             Sensor.TYPE_GEOMAGNETIC_ROTATION_VECTOR -> {
@@ -121,7 +229,7 @@ class SkySensorController(context: Context) : SensorEventListener {
     }
 
     private fun updateSmoothedAttitude(r: FloatArray) {
-        val raw = AstronomyEngine.attitudeFromSensorMatrix(r)
+        val raw = north.correct(AstronomyEngine.attitudeFromSensorMatrix(r))
         val prevF = smoothedForward
         val prevR = smoothedRight
         if (prevF == null || prevR == null) {
@@ -150,5 +258,10 @@ class SkySensorController(context: Context) : SensorEventListener {
         )
     }
 
+    // Use the accuracy attached to each event, including the heading error estimate.
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+
+    private companion object {
+        const val MANUAL = "手动观测点已保存，可随时切换回自动定位"
+    }
 }

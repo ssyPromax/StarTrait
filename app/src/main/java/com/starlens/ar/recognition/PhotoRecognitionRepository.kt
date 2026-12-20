@@ -7,6 +7,7 @@ import android.graphics.Matrix
 import android.net.Uri
 import androidx.exifinterface.media.ExifInterface
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlin.math.atan
 import kotlin.math.max
@@ -17,73 +18,52 @@ import kotlin.math.max
  */
 object PhotoRecognitionRepository {
 
-    data class LoadedPhotoAnalysis(
-        val displayBitmap: Bitmap,
-        val exifHorizontalFovDeg: Double?,
-        val result: PhotoSolveResult
-    )
+    data class Photo(val bitmap: Bitmap, val exifHorizontalFovDeg: Double? = null)
 
-    suspend fun analyzeUri(
-        context: Context,
-        uri: Uri,
-        fovOption: FovRangeOption = FovRangeOption.AUTO,
-        onProgress: ((SolveProgress) -> Unit)? = null
-    ): LoadedPhotoAnalysis = withContext(Dispatchers.Default) {
-        onProgress?.invoke(SolveProgress(0.01f, "正在读取图片与 EXIF 信息...", emptyList(), 5.0))
-        val (exifRotationDeg, exifFovDeg) = readExifMetadata(context, uri)
-        val bitmap = decodeScaledBitmap(context, uri, maxSidePx = 1440, rotationDeg = exifRotationDeg)
+    suspend fun loadUri(context: Context, uri: Uri): Photo = withContext(Dispatchers.IO) {
+        val (rotation, exifFov) = readExifMetadata(context, uri)
+        ensureActive()
+        val bitmap = decodeScaledBitmap(context, uri, maxSidePx = 1440, rotationDeg = rotation)
             ?: throw IllegalArgumentException("无法读取所选图片文件")
-        val result = analyzeBitmapInternal(bitmap, exifFovDeg, fovOption, onProgress)
-        LoadedPhotoAnalysis(displayBitmap = bitmap, exifHorizontalFovDeg = exifFovDeg, result = result)
+        Photo(bitmap, exifFov)
     }
 
-    suspend fun analyzeSamplePreset(
-        preset: SampleStarPhotoGenerator.SamplePreset,
-        fovOption: FovRangeOption = FovRangeOption.AUTO,
-        onProgress: ((SolveProgress) -> Unit)? = null
-    ): LoadedPhotoAnalysis = withContext(Dispatchers.Default) {
-        onProgress?.invoke(SolveProgress(0.01f, "正在生成星野样张...", emptyList(), 4.0))
-        val bitmap = SampleStarPhotoGenerator.renderSampleBitmap(preset, width = 1024, height = 1280)
-        val result = analyzeBitmapInternal(bitmap, exifHorizontalFovDeg = null, fovOption = fovOption, onProgress = onProgress)
-        LoadedPhotoAnalysis(displayBitmap = bitmap, exifHorizontalFovDeg = null, result = result)
-    }
+    suspend fun loadSample(preset: SampleStarPhotoGenerator.SamplePreset): Photo =
+        withContext(Dispatchers.Default) {
+            Photo(SampleStarPhotoGenerator.renderSampleBitmap(preset, width = 1024, height = 1280) {
+                ensureActive()
+            })
+        }
 
-    suspend fun analyzeBitmap(
-        bitmap: Bitmap,
-        exifHorizontalFovDeg: Double? = null,
-        fovOption: FovRangeOption = FovRangeOption.AUTO,
-        onProgress: ((SolveProgress) -> Unit)? = null
-    ): PhotoSolveResult = withContext(Dispatchers.Default) {
-        analyzeBitmapInternal(bitmap, exifHorizontalFovDeg, fovOption, onProgress)
-    }
-
-    private fun analyzeBitmapInternal(
-        bitmap: Bitmap,
-        exifHorizontalFovDeg: Double?,
+    suspend fun analyze(
+        photo: Photo,
         fovOption: FovRangeOption,
-        onProgress: ((SolveProgress) -> Unit)? = null
-    ): PhotoSolveResult {
+        onProgress: (SolveProgress) -> Unit
+    ): PhotoSolveResult = withContext(Dispatchers.Default) {
+        val bitmap = photo.bitmap
         val maxSide = max(bitmap.width, bitmap.height)
         val workBmp = if (maxSide > 1280) {
             val scale = 1280f / maxSide
-            val w = (bitmap.width * scale).toInt().coerceAtLeast(64)
-            val h = (bitmap.height * scale).toInt().coerceAtLeast(64)
+            val w = (bitmap.width * scale).toInt().coerceAtLeast(1)
+            val h = (bitmap.height * scale).toInt().coerceAtLeast(1)
             Bitmap.createScaledBitmap(bitmap, w, h, true)
         } else {
             bitmap
         }
 
+        ensureActive()
         val w = workBmp.width
         val h = workBmp.height
         val pixels = IntArray(w * h)
         workBmp.getPixels(pixels, 0, w, 0, 0, w, h)
 
-        return StarPlateSolver.solvePixels(
+        StarPlateSolver.solvePixels(
             argbPixels = pixels,
             width = w,
             height = h,
-            exifHorizontalFovDeg = exifHorizontalFovDeg,
+            exifHorizontalFovDeg = photo.exifHorizontalFovDeg,
             fovOption = fovOption,
+            checkActive = { ensureActive() },
             onProgress = onProgress
         )
     }

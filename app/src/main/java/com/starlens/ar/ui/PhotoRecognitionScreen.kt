@@ -31,6 +31,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -43,14 +44,19 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.compose.viewModel
 import com.starlens.ar.recognition.*
 import kotlinx.coroutines.launch
-import kotlin.math.abs
 import kotlin.math.hypot
-import kotlin.math.max
+
+internal class PhotoRecognitionViewModel : ViewModel() {
+    val session = PhotoAnalysisSession(viewModelScope, PhotoRecognitionRepository::analyze)
+    var customFovDeg by mutableDoubleStateOf(62.0)
+}
 
 @Composable
 fun PhotoRecognitionScreen(
@@ -63,122 +69,46 @@ fun PhotoRecognitionScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var currentBitmap by remember { mutableStateOf<Bitmap?>(null) }
-    var currentExifFov by remember { mutableStateOf<Double?>(null) }
-    var solveResult by remember { mutableStateOf<PhotoSolveResult?>(null) }
-    var isAnalyzing by remember { mutableStateOf(false) }
-    var solveProgress by remember { mutableStateOf<SolveProgress?>(null) }
-    var errorMessage by remember { mutableStateOf<String?>(null) }
-
-    var selectedFovPresetId by remember { mutableStateOf(FovRangeOption.AUTO.id) }
-    var customFovDeg by remember { mutableDoubleStateOf(62.0) }
-    var customSliderPos by remember { mutableFloatStateOf(FovRangeOption.fovToSliderPosition(62.0)) }
-
-    val activeFovOption = remember(selectedFovPresetId, customFovDeg) {
-        if (selectedFovPresetId == "custom") {
-            FovRangeOption.custom(customFovDeg)
-        } else {
-            FovRangeOption.presets.find { it.id == selectedFovPresetId } ?: FovRangeOption.AUTO
-        }
-    }
+    val model: PhotoRecognitionViewModel = viewModel()
+    val session = model.session
+    val state by session.state.collectAsState()
+    val solveProgress = state.progress
+    val errorMessage = state.error
+    val currentBitmap = state.image?.bitmap
+    val activeFovOption = state.fov
+    val selectedFovPresetId = activeFovOption.id
+    var customSliderPos by remember { mutableFloatStateOf(FovRangeOption.fovToSliderPosition(model.customFovDeg)) }
+    val customFovDeg = FovRangeOption.sliderPositionToFov(customSliderPos)
 
     var showConstellationLines by remember { mutableStateOf(true) }
     var showStarLabels by remember { mutableStateOf(true) }
     var showAllStarRings by remember { mutableStateOf(true) }
     var showFieldDots by remember { mutableStateOf(false) }
 
-    var highlightedStarId by remember { mutableStateOf<String?>(null) }
+    var highlightedStarId by remember(state.requestId) { mutableStateOf<String?>(null) }
     var isSavingImage by remember { mutableStateOf(false) }
-    var selectedConstellationFilter by remember { mutableStateOf<String?>(null) } // null = All constellations
+    var selectedConstellationFilter by remember(state.requestId) { mutableStateOf<String?>(null) } // null = All constellations
 
-    val accentColor = if (nightRedMode) Color(0xFFFF5252) else Color(0xFF64D2FF)
-    val goldColor = if (nightRedMode) Color(0xFFFF8A80) else Color(0xFFFFD573)
-    val surfaceBg = if (nightRedMode) Color(0xFF140305) else Color(0xFF0B1428)
-
-    fun reSolveCurrentPhoto(option: FovRangeOption) {
-        val bmp = currentBitmap ?: return
-        scope.launch {
-            isAnalyzing = true
-            solveProgress = SolveProgress(0.02f, "正在准备识别...", emptyList(), 5.0)
-            errorMessage = null
-            highlightedStarId = null
-            selectedConstellationFilter = null
-            runCatching {
-                PhotoRecognitionRepository.analyzeBitmap(bmp, currentExifFov, option) { solveProgress = it }
-            }.onSuccess { r ->
-                solveResult = r
-            }.onFailure { e ->
-                errorMessage = e.message ?: "重新解算失败"
-            }
-            isAnalyzing = false
-            solveProgress = null
-        }
-    }
+    val colors = MaterialTheme.colorScheme
+    val accentColor = colors.primary
+    val goldColor = colors.secondary
+    val surfaceBg = colors.surfaceContainer
 
     fun analyzeGalleryUri(uri: Uri) {
-        scope.launch {
-            isAnalyzing = true
-            solveProgress = SolveProgress(0.02f, "正在准备识别...", emptyList(), 5.0)
-            errorMessage = null
-            highlightedStarId = null
-            selectedConstellationFilter = null
-            runCatching {
-                PhotoRecognitionRepository.analyzeUri(context, uri, activeFovOption) { solveProgress = it }
-            }.onSuccess { loaded ->
-                currentBitmap = loaded.displayBitmap
-                currentExifFov = loaded.exifHorizontalFovDeg
-                solveResult = loaded.result
-            }.onFailure { e ->
-                errorMessage = e.message ?: "读取或解析星空图片失败"
-            }
-            isAnalyzing = false
-            solveProgress = null
-        }
+        val app = context.applicationContext
+        session.selectImage { PhotoRecognitionRepository.loadUri(app, uri) }
     }
 
     fun analyzePreset(preset: SampleStarPhotoGenerator.SamplePreset) {
-        scope.launch {
-            isAnalyzing = true
-            solveProgress = SolveProgress(0.02f, "正在准备识别...", emptyList(), 5.0)
-            errorMessage = null
-            highlightedStarId = null
-            selectedConstellationFilter = null
-            // Reset to AUTO if locked to an incompatible FOV preset so sample presets always showcase smoothly
-            val opt = if (selectedFovPresetId == FovRangeOption.AUTO.id ||
-                preset.horizontalFovDeg in activeFovOption.minFovDeg..activeFovOption.maxFovDeg
-            ) {
-                activeFovOption
-            } else {
-                selectedFovPresetId = FovRangeOption.AUTO.id
-                FovRangeOption.AUTO
-            }
-            runCatching {
-                PhotoRecognitionRepository.analyzeSamplePreset(preset, opt) { solveProgress = it }
-            }.onSuccess { loaded ->
-                currentBitmap = loaded.displayBitmap
-                currentExifFov = null
-                solveResult = loaded.result
-            }.onFailure { e ->
-                errorMessage = e.message ?: "样张识别失败"
-            }
-            isAnalyzing = false
-            solveProgress = null
-        }
+        val current = session.state.value.fov
+        val option = current.takeIf { preset.horizontalFovDeg in it.minFovDeg..it.maxFovDeg }
+            ?: FovRangeOption.AUTO
+        session.selectImage(option) { PhotoRecognitionRepository.loadSample(preset) }
     }
 
     LaunchedEffect(incomingCapturedBitmap) {
         if (incomingCapturedBitmap != null) {
-            isAnalyzing = true
-            solveProgress = SolveProgress(0.02f, "正在准备识别...", emptyList(), 5.0)
-            errorMessage = null
-            highlightedStarId = null
-            selectedConstellationFilter = null
-            currentBitmap = incomingCapturedBitmap
-            currentExifFov = null
-            val res = PhotoRecognitionRepository.analyzeBitmap(incomingCapturedBitmap, null, activeFovOption) { solveProgress = it }
-            solveResult = res
-            isAnalyzing = false
-            solveProgress = null
+            session.selectImage { PhotoRecognitionRepository.Photo(incomingCapturedBitmap) }
             onConsumedIncomingBitmap()
         }
     }
@@ -195,7 +125,14 @@ fun PhotoRecognitionScreen(
         if (uri != null) analyzeGalleryUri(uri)
     }
 
-    val res = solveResult
+    val pickPhoto: () -> Unit = {
+        try {
+            photoPickerLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+        } catch (_: android.content.ActivityNotFoundException) {
+            fallbackFileLauncher.launch("image/*")
+        }
+    }
+    val res = state.result
     val filteredStarList = remember(res, selectedConstellationFilter) {
         if (res == null) emptyList()
         else if (selectedConstellationFilter == null) res.identifiedStars
@@ -205,73 +142,106 @@ fun PhotoRecognitionScreen(
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .background(if (nightRedMode) Color(0xFF080102) else Color(0xFF050914))
+            .background(colors.background)
             .statusBarsPadding(),
         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // ==================== 1. Clean Header & Upload Button ====================
         item {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = "照片识星",
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = Color.White
-                )
-                IconButton(
-                    onClick = onManualCheckUpdate,
-                    modifier = Modifier.size(34.dp)
-                ) {
-                    Icon(
-                        Icons.Default.SystemUpdate,
-                        contentDescription = "检查更新",
-                        tint = accentColor
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        "照片识星",
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = colors.onBackground
                     )
+                    Text(
+                        "星图匹配在本机完成",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurfaceVariant
+                    )
+                }
+                FilledTonalIconButton(onClick = onManualCheckUpdate) {
+                    Icon(Icons.Default.SystemUpdate, contentDescription = "检查更新", tint = accentColor)
                 }
             }
         }
 
         item {
-            Button(
-                onClick = {
-                    runCatching {
-                        photoPickerLauncher.launch(
-                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                        )
-                    }.onFailure {
-                        fallbackFileLauncher.launch("image/*")
-                    }
-                },
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = accentColor,
-                    contentColor = Color(0xFF041424)
-                ),
-                shape = RoundedCornerShape(14.dp),
+            val empty = res == null && solveProgress == null
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(46.dp)
+                    .clip(RoundedCornerShape(22.dp))
+                    .background(Brush.linearGradient(listOf(colors.primaryContainer, surfaceBg)))
+                    .padding(if (empty) 18.dp else 10.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
-                Icon(Icons.Default.UploadFile, contentDescription = null, modifier = Modifier.size(19.dp))
-                Spacer(Modifier.width(8.dp))
-                Text("上传星空照片", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                if (empty) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                "在照片中找星座",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.onPrimaryContainer
+                            )
+                            Text(
+                                "选一张星点清晰的夜空照片，或试试下方样张。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.onSurfaceVariant
+                            )
+                        }
+                        ConstellationPreview(Modifier.size(80.dp))
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Button(
+                        onClick = pickPhoto,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp)
+                    ) {
+                        Icon(Icons.Default.PhotoLibrary, contentDescription = null, modifier = Modifier.size(20.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(if (empty) "选择星空照片" else "更换照片", fontWeight = FontWeight.SemiBold)
+                    }
+                    FilledTonalIconButton(
+                        onClick = onBackToArCamera,
+                        modifier = Modifier.size(48.dp),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = IconButtonDefaults.filledTonalIconButtonColors(
+                            containerColor = colors.surfaceContainerHigh,
+                            contentColor = accentColor
+                        )
+                    ) {
+                        Icon(Icons.Default.CameraAlt, contentDescription = "返回实景相机")
+                    }
+                }
             }
         }
 
-        // ==================== 1b. Two-Row FOV Mode Selector (No Horizontal Scroll) ====================
         item {
             Surface(
                 color = surfaceBg,
-                shape = RoundedCornerShape(14.dp),
-                border = BorderStroke(1.dp, accentColor.copy(alpha = 0.22f)),
+                shape = RoundedCornerShape(20.dp),
+                border = BorderStroke(1.dp, colors.outlineVariant),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    modifier = Modifier.padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Row(
@@ -280,86 +250,37 @@ fun PhotoRecognitionScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "视场设定",
-                            fontSize = 12.sp,
+                            text = "镜头视场",
+                            fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold,
-                            color = Color.White.copy(alpha = 0.85f)
+                            color = colors.onSurfaceVariant
                         )
                         Text(
                             text = activeFovOption.subtitle,
+                            modifier = Modifier.weight(1f),
+                            textAlign = TextAlign.End,
                             fontSize = 11.sp,
                             color = accentColor
                         )
                     }
 
-                    val selectPreset: (FovRangeOption) -> Unit = { opt ->
-                        selectedFovPresetId = opt.id
-                        if (currentBitmap != null && !isAnalyzing) {
-                            reSolveCurrentPhoto(opt)
-                        }
-                    }
-
                     val isCustom = selectedFovPresetId == "custom"
-
-                    // Row 1 (视场由大到小): 自动盲解 | 超广角 | 手机主摄
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        FovGridButton(
-                            label = FovRangeOption.AUTO.label,
-                            active = selectedFovPresetId == FovRangeOption.AUTO.id,
-                            accent = accentColor,
-                            modifier = Modifier.weight(1f),
-                            onClick = { selectPreset(FovRangeOption.AUTO) }
-                        )
-                        FovGridButton(
-                            label = FovRangeOption.ULTRA_WIDE.label,
-                            active = selectedFovPresetId == FovRangeOption.ULTRA_WIDE.id,
-                            accent = goldColor,
-                            modifier = Modifier.weight(1f),
-                            onClick = { selectPreset(FovRangeOption.ULTRA_WIDE) }
-                        )
-                        FovGridButton(
-                            label = FovRangeOption.PHONE_MAIN.label,
-                            active = selectedFovPresetId == FovRangeOption.PHONE_MAIN.id,
-                            accent = goldColor,
-                            modifier = Modifier.weight(1f),
-                            onClick = { selectPreset(FovRangeOption.PHONE_MAIN) }
-                        )
-                    }
-
-                    // Row 2 (视场由大到小): 标准/人像 | 长焦深空 | 自定义视场
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        FovGridButton(
-                            label = FovRangeOption.STANDARD.label,
-                            active = selectedFovPresetId == FovRangeOption.STANDARD.id,
-                            accent = goldColor,
-                            modifier = Modifier.weight(1f),
-                            onClick = { selectPreset(FovRangeOption.STANDARD) }
-                        )
-                        FovGridButton(
-                            label = FovRangeOption.TELEPHOTO.label,
-                            active = selectedFovPresetId == FovRangeOption.TELEPHOTO.id,
-                            accent = goldColor,
-                            modifier = Modifier.weight(1f),
-                            onClick = { selectPreset(FovRangeOption.TELEPHOTO) }
-                        )
-                        FovGridButton(
-                            label = if (isCustom) "自定义 ${FovRangeOption.formatFovDeg(customFovDeg)}" else "自定义视场",
-                            active = isCustom,
-                            accent = goldColor,
-                            modifier = Modifier.weight(1f),
-                            onClick = {
-                                selectedFovPresetId = "custom"
-                                if (currentBitmap != null && !isAnalyzing) {
-                                    reSolveCurrentPhoto(FovRangeOption.custom(customFovDeg))
-                                }
+                    val options = FovRangeOption.presets + FovRangeOption.custom(customFovDeg)
+                    options.chunked(3).forEach { row ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            row.forEach { option ->
+                                FovGridButton(
+                                    label = if (option.id == "custom") "自定义" else option.label,
+                                    active = option.id == selectedFovPresetId,
+                                    accent = accentColor,
+                                    modifier = Modifier.weight(1f),
+                                    onClick = { session.selectFov(option) }
+                                )
                             }
-                        )
+                        }
                     }
 
                     if (isCustom) {
@@ -380,13 +301,12 @@ fun PhotoRecognitionScreen(
                                     value = customSliderPos,
                                     onValueChange = { pos ->
                                         customSliderPos = pos
-                                        customFovDeg = FovRangeOption.sliderPositionToFov(pos)
                                     },
                                     onValueChangeFinished = {
-                                        customSliderPos = FovRangeOption.fovToSliderPosition(customFovDeg)
-                                        if (currentBitmap != null && !isAnalyzing) {
-                                            reSolveCurrentPhoto(FovRangeOption.custom(customFovDeg))
-                                        }
+                                        val fov = FovRangeOption.sliderPositionToFov(customSliderPos)
+                                        model.customFovDeg = fov
+                                        customSliderPos = FovRangeOption.fovToSliderPosition(fov)
+                                        session.selectFov(FovRangeOption.custom(fov))
                                     },
                                     valueRange = 0f..1f,
                                     colors = SliderDefaults.colors(
@@ -406,7 +326,7 @@ fun PhotoRecognitionScreen(
                                     Text(
                                         text = tick,
                                         fontSize = 10.sp,
-                                        color = Color.White.copy(alpha = 0.45f)
+                                        color = colors.onSurfaceVariant
                                     )
                                 }
                             }
@@ -426,7 +346,7 @@ fun PhotoRecognitionScreen(
                 Text(
                     text = "样张",
                     fontSize = 12.sp,
-                    color = Color.White.copy(alpha = 0.6f)
+                    color = colors.onSurfaceVariant
                 )
                 LazyRow(
                     modifier = Modifier.weight(1f),
@@ -445,9 +365,8 @@ fun PhotoRecognitionScreen(
         }
 
         // ==================== 3. Loading Progress Bar + Traversed FOV & ETA ====================
-        if (isAnalyzing) {
+        solveProgress?.let { prog ->
             item {
-                val prog = solveProgress ?: SolveProgress(0.05f, "正在遍历视场并评估最可能星图...", emptyList(), 5.0)
                 val pct = (prog.fraction * 100f).toInt().coerceIn(0, 100)
                 val etaText = when {
                     prog.estimatedRemainingSec < 0.8 -> "即将完成"
@@ -472,16 +391,14 @@ fun PhotoRecognitionScreen(
                         ) {
                             Text(
                                 text = prog.currentStageLabel,
-                                color = Color.White,
+                                color = colors.onSurface,
                                 fontWeight = FontWeight.SemiBold,
                                 fontSize = 13.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f)
                             )
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                text = "$pct% · 预计 $etaText",
+                                text = "$pct% · $etaText",
                                 color = goldColor,
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 12.sp
@@ -491,7 +408,7 @@ fun PhotoRecognitionScreen(
                         LinearProgressIndicator(
                             progress = { prog.fraction.coerceIn(0f, 1f) },
                             color = accentColor,
-                            trackColor = Color.White.copy(alpha = 0.14f),
+                            trackColor = colors.outlineVariant,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(6.dp)
@@ -513,19 +430,19 @@ fun PhotoRecognitionScreen(
         errorMessage?.let { err ->
             item {
                 Surface(
-                    color = Color(0xFF2B1016),
+                    color = colors.errorContainer,
                     shape = RoundedCornerShape(14.dp),
-                    border = BorderStroke(1.dp, Color(0xFFFF6E6E)),
+                    border = BorderStroke(1.dp, colors.error.copy(alpha = 0.6f)),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text(text = err, color = Color(0xFFFFB4AB), fontSize = 13.sp, modifier = Modifier.padding(14.dp))
+                    Text(text = err, color = colors.onErrorContainer, fontSize = 13.sp, modifier = Modifier.padding(14.dp))
                 }
             }
         }
 
         // ==================== 4. Zoomable Annotated HD Star Photo Viewer ====================
         val bmp = currentBitmap
-        if (bmp != null && res != null && !isAnalyzing) {
+        if (bmp != null && res != null) {
             item {
                 ZoomableAnnotatedStarPhotoCard(
                     bitmap = bmp,
@@ -587,7 +504,7 @@ fun PhotoRecognitionScreen(
                     shape = RoundedCornerShape(18.dp),
                     border = BorderStroke(
                         1.dp,
-                        if (res.isSolved) accentColor.copy(alpha = 0.45f) else Color(0xFFFF8A80).copy(alpha = 0.5f)
+                        if (res.isSolved) accentColor.copy(alpha = 0.45f) else colors.error.copy(alpha = 0.5f)
                     ),
                     modifier = Modifier.fillMaxWidth()
                 ) {
@@ -600,19 +517,19 @@ fun PhotoRecognitionScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
+                            Row(modifier = Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
                                 Icon(
                                     imageVector = if (res.isSolved) Icons.Default.Verified else Icons.Default.Info,
                                     contentDescription = null,
-                                    tint = if (res.isSolved) goldColor else Color(0xFFFF8A80),
+                                    tint = if (res.isSolved) goldColor else colors.error,
                                     modifier = Modifier.size(20.dp)
                                 )
                                 Spacer(Modifier.width(6.dp))
                                 Text(
-                                    text = if (res.isSolved) "识别成功 · ${res.confidencePercent}%" else "未能匹配星图",
+                                    text = if (res.isSolved) "已匹配 ${res.identifiedStars.size} 颗星" else "未能匹配星图",
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 15.sp,
-                                    color = Color.White
+                                    color = colors.onSurface
                                 )
                             }
                             if (res.isSolved) {
@@ -628,19 +545,26 @@ fun PhotoRecognitionScreen(
                         Text(
                             text = res.statusMessage,
                             fontSize = 13.sp,
-                            color = Color.White.copy(alpha = 0.90f),
+                            color = colors.onSurfaceVariant,
                             lineHeight = 18.sp
                         )
 
                         if (res.isSolved) {
+                            res.medianPixelErrorPx?.let { error ->
+                                Text(
+                                    text = "星点偏差中位数 ${"%.2f".format(error)} px · 解算图 ${res.imageWidth} × ${res.imageHeight}",
+                                    fontSize = 12.sp,
+                                    color = goldColor
+                                )
+                            }
                             Text(
                                 text = "RA ${"%.2f".format(res.centerRaHours)}h · Dec ${"%+.2f°".format(res.centerDecDeg)} · V≤${"%.1f".format(res.catalogDepthMag)} · ${res.detectedBlobCount} 星点",
                                 fontSize = 12.sp,
-                                color = Color.White.copy(alpha = 0.68f)
+                                color = colors.onSurfaceVariant
                             )
 
                             if (res.constellationsSummary.isNotEmpty()) {
-                                HorizontalDivider(color = Color.White.copy(alpha = 0.1f))
+                                HorizontalDivider(color = colors.outlineVariant)
                                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     item {
                                         val isAll = selectedConstellationFilter == null
@@ -653,7 +577,7 @@ fun PhotoRecognitionScreen(
                                             Text(
                                                 text = "全部星座 (${res.identifiedStars.size}颗)",
                                                 fontSize = 12.sp,
-                                                color = if (isAll) goldColor else Color.White,
+                                                color = if (isAll) goldColor else colors.onSurface,
                                                 fontWeight = FontWeight.Bold,
                                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                                             )
@@ -672,7 +596,7 @@ fun PhotoRecognitionScreen(
                                             Text(
                                                 text = "${constellation.nameZh} · $count 颗",
                                                 fontSize = 12.sp,
-                                                color = if (isSelected) goldColor else Color.White,
+                                                color = if (isSelected) goldColor else colors.onSurface,
                                                 fontWeight = FontWeight.Medium,
                                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                                             )
@@ -697,18 +621,18 @@ fun PhotoRecognitionScreen(
                         text = filterTitle,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Bold,
-                        color = Color.White
+                        color = colors.onSurface
                     )
                 }
 
                 items(filteredStarList, key = { it.star.id }) { item ->
                     val isSelected = highlightedStarId == item.star.id
                     Surface(
-                        color = if (isSelected) Color(0xFF1A2B52) else surfaceBg,
+                        color = if (isSelected) colors.secondaryContainer else surfaceBg,
                         shape = RoundedCornerShape(14.dp),
                         border = BorderStroke(
                             1.dp,
-                            if (isSelected) goldColor else Color.White.copy(alpha = 0.12f)
+                            if (isSelected) goldColor else colors.outlineVariant
                         ),
                         modifier = Modifier
                             .fillMaxWidth()
@@ -731,7 +655,7 @@ fun PhotoRecognitionScreen(
                                     modifier = Modifier
                                         .size(11.dp)
                                         .clip(CircleShape)
-                                        .background(item.star.displayColor)
+                                        .background(if (nightRedMode) goldColor else item.star.displayColor)
                                 )
                                 Spacer(Modifier.width(10.dp))
                                 Column {
@@ -748,13 +672,13 @@ fun PhotoRecognitionScreen(
                                         text = titleLine,
                                         fontSize = 14.sp,
                                         fontWeight = FontWeight.Bold,
-                                        color = Color.White
+                                        color = colors.onSurface
                                     )
                                     val codeBadge = if (item.star.hasTraditionalChineseName) "${item.star.tycId} · " else ""
                                     Text(
                                         text = "${codeBadge}视星等 ${"%.2f".format(item.star.magnitude)} · ${item.star.spectralLabel} · 偏差 ${"%.1f".format(item.pixelErrorPx)}px",
                                         fontSize = 11.sp,
-                                        color = Color.White.copy(alpha = 0.72f)
+                                        color = colors.onSurfaceVariant
                                     )
                                 }
                             }
@@ -779,13 +703,13 @@ fun PhotoRecognitionScreen(
                 }
             }
 
-            // ==================== 7. Additional >6.0 Mag Faint Field Stars Constellation Localization ====================
+            // Additional detections without a match in the catalog.
             if (res.isSolved && res.fieldStars.isNotEmpty()) {
                 item {
                     Surface(
                         color = surfaceBg,
                         shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.1f)),
+                        border = BorderStroke(1.dp, colors.outlineVariant),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Column(
@@ -797,53 +721,47 @@ fun PhotoRecognitionScreen(
                                 .sortedByDescending { it.value }
                                 .joinToString("、") { "${it.key} (${it.value}颗)" }
                             Text(
-                                text = "其余 ${res.fieldStars.size} 颗 6 等以下微弱暗星天区归属",
+                                text = "未匹配星点 · ${res.fieldStars.size} 个",
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = accentColor
                             )
                             Text(
-                                text = "通过盲解天球变换矩阵精确定位，画面中其余超暗背景恒星分别位于：$summaryText。可开启上方【微弱暗星】开关或双指放大星图查看细节。",
+                                text = "按星图估算的位置分布：$summaryText。部分星点可能是噪声，可打开「未匹配星点」查看。",
                                 fontSize = 12.sp,
-                                color = Color.White.copy(alpha = 0.75f),
+                                color = colors.onSurfaceVariant,
                                 lineHeight = 17.sp
                             )
                         }
                     }
                 }
             }
-        } else if (!isAnalyzing) {
-            item {
-                Surface(
-                    color = surfaceBg,
-                    shape = RoundedCornerShape(20.dp),
-                    border = BorderStroke(1.dp, accentColor.copy(alpha = 0.28f)),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(24.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.ImageSearch,
-                            contentDescription = null,
-                            tint = accentColor.copy(alpha = 0.85f),
-                            modifier = Modifier.size(36.dp)
-                        )
-                        Text(
-                            text = "上传星空照片，自动识别恒星与星座",
-                            fontSize = 14.sp,
-                            color = Color.White.copy(alpha = 0.78f)
-                        )
-                    }
-                }
-            }
         }
 
         item { Spacer(Modifier.height(24.dp)) }
+    }
+}
+
+@Composable
+private fun ConstellationPreview(modifier: Modifier) {
+    val accent = MaterialTheme.colorScheme.primary
+    val gold = MaterialTheme.colorScheme.secondary
+    Canvas(modifier) {
+        // The Big Dipper's curved handle and bowl.
+        val points = listOf(
+            Offset(0.05f, 0.27f), Offset(0.21f, 0.22f), Offset(0.36f, 0.32f),
+            Offset(0.47f, 0.49f), Offset(0.60f, 0.75f), Offset(0.89f, 0.68f), Offset(0.95f, 0.37f)
+        ).map { it * size.minDimension }
+        drawCircle(accent.copy(alpha = 0.08f), radius = size.minDimension * 0.45f)
+        val path = points + points[3]
+        path.zipWithNext { a, b ->
+            drawLine(accent.copy(alpha = 0.5f), a, b, strokeWidth = 1.dp.toPx())
+        }
+        points.forEachIndexed { index, p ->
+            val color = if (index == 6) gold else accent
+            drawCircle(color.copy(alpha = 0.14f), radius = 5.dp.toPx(), center = p)
+            drawCircle(color, radius = if (index == 6) 2.8.dp.toPx() else 2.dp.toPx(), center = p)
+        }
     }
 }
 
@@ -872,6 +790,7 @@ private fun ZoomableAnnotatedStarPhotoCard(
     onSaveAnnotatedImage: () -> Unit,
     onSelectStar: (String) -> Unit
 ) {
+    val colors = MaterialTheme.colorScheme
     val imageBitmap = remember(bitmap) { bitmap.asImageBitmap() }
     val aspectRatio = remember(bitmap) {
         (bitmap.width.toFloat() / bitmap.height.toFloat()).coerceIn(0.55f, 1.85f)
@@ -880,6 +799,13 @@ private fun ZoomableAnnotatedStarPhotoCard(
     var zoomScale by remember(bitmap) { mutableFloatStateOf(1f) }
     var panOffset by remember(bitmap) { mutableStateOf(Offset.Zero) }
 
+    val orderedStars = remember(result, highlightedStarId) {
+        result.identifiedStars.sortedWith(
+            compareByDescending<IdentifiedPhotoStar> { it.star.id == highlightedStarId }
+                .thenByDescending { it.star.hasTraditionalChineseName && it.star.magnitude <= 4.5f }
+                .thenBy { it.star.magnitude }
+        )
+    }
     val starTextPaint = remember {
         Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = android.graphics.Color.WHITE
@@ -919,7 +845,7 @@ private fun ZoomableAnnotatedStarPhotoCard(
                     item { FilterPill("星座连线", showConstellationLines, accentColor, onToggleLines) }
                     item { FilterPill("星名标注", showStarLabels, accentColor, onToggleLabels) }
                     item { FilterPill("全部星圈(${result.identifiedStars.size})", showAllStarRings, accentColor, onToggleAllRings) }
-                    item { FilterPill("微弱暗星", showFieldDots, accentColor, onToggleFieldDots) }
+                    item { FilterPill("未匹配星点", showFieldDots, accentColor, onToggleFieldDots) }
                     if (zoomScale > 1.05f) {
                         item {
                             FilterPill(
@@ -1037,7 +963,7 @@ private fun ZoomableAnnotatedStarPhotoCard(
                 // Underlying starry sky photo scaled/translated by hardware graphicsLayer
                 Image(
                     bitmap = imageBitmap,
-                    contentDescription = "已上传的星空照片",
+                    contentDescription = "本地星空照片",
                     contentScale = ContentScale.FillBounds,
                     modifier = Modifier
                         .fillMaxSize()
@@ -1109,13 +1035,13 @@ private fun ZoomableAnnotatedStarPhotoCard(
                         }
                     }
 
-                    // 2. Optional faint >6.0 mag field stars
+                    // 2. Optional unmatched detections
                     if (showFieldDots) {
                         for (fs in result.fieldStars) {
                             val pos = toScreen(fs.normX, fs.normY)
                             if (pos.x !in -10f..(w + 10f) || pos.y !in -10f..(h + 10f)) continue
                             drawCircle(
-                                color = Color(0x8880D8FF),
+                                color = accentColor.copy(alpha = 0.55f),
                                 radius = 4.dp.toPx(),
                                 center = pos,
                                 style = Stroke(width = 1.dp.toPx())
@@ -1124,11 +1050,6 @@ private fun ZoomableAnnotatedStarPhotoCard(
                     }
 
                     // 3. Draw Identified Stars (Selected -> Named Bright -> Faint Tycho-2 so Smart Label Placement prioritizes named stars!)
-                    val orderedStars = result.identifiedStars.sortedWith(
-                        compareByDescending<IdentifiedPhotoStar> { it.star.id == highlightedStarId }
-                            .thenByDescending { it.star.hasTraditionalChineseName && it.star.magnitude <= 4.5f }
-                            .thenBy { it.star.magnitude }
-                    )
 
                     // Progressive magnitude depth for labels as user zooms in (revealing TYC codes at high zoom!)
                     val labelMagCutoff = when {
@@ -1193,7 +1114,7 @@ private fun ZoomableAnnotatedStarPhotoCard(
                             cleanStarName
                         }
 
-                        starTextPaint.color = if (isHighlighted) goldColor.toArgb() else android.graphics.Color.WHITE
+                        starTextPaint.color = if (isHighlighted) goldColor.toArgb() else colors.onSurface.toArgb()
                         starTextPaint.textSize = if (isHighlighted) 28f else 22f
                         starTextPaint.textAlign = Paint.Align.LEFT
 
@@ -1242,7 +1163,7 @@ private fun ZoomableAnnotatedStarPhotoCard(
 
                 // Subtle bottom-right zoom & gesture hint badge
                 Surface(
-                    color = Color(0xAA060D1F),
+                    color = colors.surfaceContainerLowest.copy(alpha = 0.82f),
                     shape = RoundedCornerShape(8.dp),
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
@@ -1250,7 +1171,7 @@ private fun ZoomableAnnotatedStarPhotoCard(
                 ) {
                     Text(
                         text = if (zoomScale > 1.05f) "${"%.1fx".format(zoomScale)} · 拖动浏览密集星群" else "双指放大 / 双击查看全部密集星名",
-                        color = Color.White.copy(alpha = 0.8f),
+                        color = colors.onSurfaceVariant,
                         fontSize = 10.sp,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                     )
@@ -1267,18 +1188,19 @@ private fun FilterPill(
     accent: Color,
     onClick: () -> Unit
 ) {
+    val colors = MaterialTheme.colorScheme
     Surface(
-        color = if (active) accent.copy(alpha = 0.2f) else Color.Transparent,
+        onClick = onClick,
+        color = if (active) accent.copy(alpha = 0.16f) else colors.surfaceContainerLow,
         shape = CircleShape,
-        border = BorderStroke(1.dp, if (active) accent else Color.White.copy(alpha = 0.25f)),
-        modifier = Modifier.clickable(onClick = onClick)
+        border = BorderStroke(1.dp, if (active) accent else colors.outlineVariant)
     ) {
         Text(
             text = label,
-            fontSize = 11.sp,
-            color = if (active) Color.White else Color.White.copy(alpha = 0.7f),
+            fontSize = 12.sp,
+            color = if (active) accent else colors.onSurfaceVariant,
             fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
         )
     }
 }
@@ -1291,27 +1213,24 @@ private fun FovGridButton(
     modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
+    val colors = MaterialTheme.colorScheme
     Surface(
-        color = if (active) accent.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.04f),
-        shape = RoundedCornerShape(10.dp),
-        border = BorderStroke(1.dp, if (active) accent else Color.White.copy(alpha = 0.16f)),
-        modifier = modifier
-            .height(34.dp)
-            .clickable(onClick = onClick)
+        selected = active,
+        onClick = onClick,
+        color = if (active) colors.primaryContainer else colors.surfaceContainerHigh,
+        shape = RoundedCornerShape(12.dp),
+        border = if (active) BorderStroke(1.dp, accent) else null,
+        modifier = modifier.heightIn(min = 44.dp)
     ) {
         Box(
             contentAlignment = Alignment.Center,
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 6.dp)
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 8.dp)
         ) {
             Text(
                 text = label,
-                fontSize = 12.sp,
-                color = if (active) Color.White else Color.White.copy(alpha = 0.78f),
-                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.labelMedium,
+                color = if (active) colors.onPrimaryContainer else colors.onSurfaceVariant,
+                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
                 textAlign = TextAlign.Center
             )
         }

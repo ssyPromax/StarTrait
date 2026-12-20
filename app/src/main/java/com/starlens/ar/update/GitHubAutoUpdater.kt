@@ -6,7 +6,9 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -131,31 +133,36 @@ object GitHubAutoUpdater {
     suspend fun checkForUpdate(context: Context): UpdateCheckOutcome = withContext(Dispatchers.IO) {
         val currentVer = getCurrentVersionName(context)
 
-        // 1. Try GitHub REST API first (rich metadata in 1 request when not rate-limited)
-        val apiOutcome = runCatching { checkViaGitHubApi(currentVer) }.getOrNull()
-        if (apiOutcome != null && apiOutcome !is UpdateCheckOutcome.Error) {
-            return@withContext apiOutcome
+        val api = optionalRequest { checkViaGitHubApi(currentVer) }
+        if (api != null && api !is UpdateCheckOutcome.Error) return@withContext api
+
+        val tag = optionalRequest { fetchLatestTagViaWebRedirect(currentVer) }
+            ?: return@withContext UpdateCheckOutcome.Error("无法连接 GitHub，请检查网络后重试")
+        if (extractVersionNumbers(tag).isEmpty()) {
+            return@withContext UpdateCheckOutcome.Error("无法读取 GitHub 版本信息")
         }
+        checkViaGitHubWeb(currentVer, tag)
+    }
 
-        // 2. Fallback to GitHub Web endpoints (no 60 req/hr unauthenticated API 403 rate limit!)
-        val webOutcome = runCatching { checkViaGitHubWeb(currentVer) }
-            .getOrElse { e ->
-                UpdateCheckOutcome.Error("检查更新失败：${e.localizedMessage ?: "网络超时"}")
-            }
-
-        if (webOutcome !is UpdateCheckOutcome.Error) {
-            return@withContext webOutcome
+    // Check cancellation at each boundary so an interrupted request never starts another fallback.
+    private suspend fun <T> optionalRequest(request: () -> T): T? {
+        coroutineContext.ensureActive()
+        return try {
+            runInterruptible { request() }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            coroutineContext.ensureActive()
+            null
         }
-
-        // If both failed, prefer the web error or API error
-        webOutcome
     }
 
     private fun checkViaGitHubApi(currentVer: String): UpdateCheckOutcome {
         val conn = (URL(LATEST_RELEASE_API).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
-            connectTimeout = 8_000
-            readTimeout = 10_000
+            connectTimeout = 4_000
+            readTimeout = 5_000
+            useCaches = false
             setRequestProperty("Accept", "application/vnd.github+json")
             setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
             setRequestProperty("User-Agent", "StarTrait-Android/$currentVer")
@@ -170,7 +177,10 @@ object GitHubAutoUpdater {
             val json = JSONObject(body)
 
             val tagName = json.optString("tag_name", "").trim()
-            if (tagName.isEmpty() || !isRemoteNewer(currentVer, tagName)) {
+            if (extractVersionNumbers(tagName).isEmpty()) {
+                return UpdateCheckOutcome.Error("无法读取 GitHub 版本信息")
+            }
+            if (!isRemoteNewer(currentVer, tagName)) {
                 return UpdateCheckOutcome.UpToDate(currentVer)
             }
 
@@ -219,23 +229,20 @@ object GitHubAutoUpdater {
      * `releases/expanded_assets/<tag>` (APK asset URL), and `releases.atom` (release notes).
      * Avoids `api.github.com` HTTP 403 rate limits on shared IPs.
      */
-    private fun checkViaGitHubWeb(currentVer: String): UpdateCheckOutcome {
-        val tagName = fetchLatestTagViaWebRedirect(currentVer)
-            ?: return UpdateCheckOutcome.Error("无法从 GitHub 获取最新版本信息")
-
+    private suspend fun checkViaGitHubWeb(currentVer: String, tagName: String): UpdateCheckOutcome {
         if (!isRemoteNewer(currentVer, tagName)) {
             return UpdateCheckOutcome.UpToDate(currentVer)
         }
 
         val htmlUrl = "https://github.com/$GITHUB_OWNER/$GITHUB_REPO/releases/tag/$tagName"
-        val apkAssetPath = runCatching { fetchApkAssetPathViaExpandedAssets(tagName, currentVer) }.getOrNull()
+        val apkAssetPath = optionalRequest { fetchApkAssetPathViaExpandedAssets(tagName, currentVer) }
         val apkUrl = apkAssetPath?.let { path ->
             if (path.startsWith("http")) path else "https://github.com$path"
         }
         val apkName = apkAssetPath?.substringAfterLast('/')?.takeIf { it.endsWith(".apk", ignoreCase = true) }
             ?: "StarTrait-$tagName.apk"
 
-        val atomPair = runCatching { fetchReleaseNotesViaAtom(tagName, currentVer) }.getOrNull()
+        val atomPair = optionalRequest { fetchReleaseNotesViaAtom(tagName, currentVer) }
         val title = atomPair?.first?.ifBlank { tagName } ?: tagName
         val notes = atomPair?.second?.ifBlank { DEFAULT_NOTES } ?: DEFAULT_NOTES
 
@@ -258,8 +265,9 @@ object GitHubAutoUpdater {
         val conn = (URL(LATEST_RELEASE_WEB).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             instanceFollowRedirects = false
-            connectTimeout = 10_000
-            readTimeout = 12_000
+            connectTimeout = 4_000
+            readTimeout = 5_000
+            useCaches = false
             setRequestProperty("Accept", "application/json")
             setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android) StarTrait/$currentVer")
         }
@@ -285,8 +293,9 @@ object GitHubAutoUpdater {
         val url = "https://github.com/$GITHUB_OWNER/$GITHUB_REPO/releases/expanded_assets/$tagName"
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
-            connectTimeout = 10_000
-            readTimeout = 12_000
+            connectTimeout = 4_000
+            readTimeout = 5_000
+            useCaches = false
             setRequestProperty("Accept", "text/html, */*")
             setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android) StarTrait/$currentVer")
         }
@@ -302,8 +311,9 @@ object GitHubAutoUpdater {
     private fun fetchReleaseNotesViaAtom(tagName: String, currentVer: String): Pair<String, String>? {
         val conn = (URL(RELEASES_ATOM_URL).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
-            connectTimeout = 8_000
-            readTimeout = 10_000
+            connectTimeout = 4_000
+            readTimeout = 5_000
+            useCaches = false
             setRequestProperty("Accept", "application/atom+xml, application/xml, text/xml")
             setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android) StarTrait/$currentVer")
         }
@@ -425,7 +435,8 @@ object GitHubAutoUpdater {
                 }
             }
 
-            if (partFile.length() < 100_000L) {
+            val expected = release.apkSizeBytes.takeIf { it > 0L } ?: contentLength
+            if (partFile.length() < 100_000L || (expected > 0L && partFile.length() != expected)) {
                 partFile.delete()
                 throw IllegalStateException("下载的安装包文件不完整")
             }

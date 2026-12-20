@@ -9,6 +9,7 @@ import com.starlens.ar.recognition.SampleStarPhotoGenerator
 import com.starlens.ar.recognition.StarPlateSolver
 import com.starlens.ar.update.GitHubAutoUpdater
 import org.junit.Assert.*
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import java.io.File
 import kotlin.math.abs
@@ -206,14 +207,14 @@ class AstronomyAndPlateSolverTest {
 
     @Test
     fun realUserSmartphonePhoto_solvesWithDeepTycho2Matches() {
-        val photoPath = System.getenv("STARTRAIT_BENCHMARK_PHOTO") ?: return
+        val photoPath = System.getenv("STARTRAIT_BENCHMARK_PHOTO").orEmpty()
         val realFile = File(photoPath)
-        if (!realFile.exists()) return
+        assumeTrue("Set STARTRAIT_BENCHMARK_PHOTO to a readable reference photo", realFile.isFile && realFile.canRead())
 
         val (w, h, pixels) = readDesktopImageArgb(realFile)
         val res = StarPlateSolver.solvePixels(pixels, w, h, exifHorizontalFovDeg = null)
         println("=== TYCHO-2 REAL USER PHOTO RESULT ===")
-        println("Solved=${res.isSolved} conf=${res.confidencePercent}% FOV=${"%.2f".format(res.horizontalFovDeg)}° depth=V<=${res.catalogDepthMag}")
+        println("Solved=${res.isSolved} medianError=${res.medianPixelErrorPx}px FOV=${"%.2f".format(res.horizontalFovDeg)}° depth=V<=${res.catalogDepthMag}")
         println("Status: ${res.statusMessage}")
 
         assertTrue("Real user photo MUST solve!", res.isSolved)

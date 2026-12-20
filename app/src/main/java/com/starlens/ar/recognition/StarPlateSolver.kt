@@ -120,7 +120,8 @@ data class SolveProgress(
 
 data class PhotoSolveResult(
     val isSolved: Boolean,
-    val confidencePercent: Int,
+    val imageWidth: Int,
+    val imageHeight: Int,
     val statusMessage: String,
     val centerRaHours: Double,
     val centerDecDeg: Double,
@@ -131,7 +132,12 @@ data class PhotoSolveResult(
     val fieldStars: List<FieldPhotoStar>,
     val constellationOverlays: List<PhotoConstellationOverlay>,
     val constellationsSummary: List<Pair<Constellation, Int>>
-)
+) {
+    // Measured on the actual image used by the solver, which may be downsampled.
+    val medianPixelErrorPx: Float? = identifiedStars.map { it.pixelErrorPx }.sorted().let { errors ->
+        if (errors.isEmpty()) null else (errors[(errors.size - 1) / 2] + errors[errors.size / 2]) * 0.5f
+    }
+}
 
 /**
  * Dual-Tier Astrometric Plate Solver v2.1 (Hipparcos Complete Bright Layer + Tycho-2 Deep-Sky Spatial Layer).
@@ -886,16 +892,17 @@ object StarPlateSolver {
         height: Int,
         exifHorizontalFovDeg: Double? = null,
         fovOption: FovRangeOption = FovRangeOption.AUTO,
+        checkActive: () -> Unit = {},
         onProgress: ((SolveProgress) -> Unit)? = null
     ): PhotoSolveResult {
         onProgress?.invoke(SolveProgress(0.02f, "正在提取画面星点...", emptyList(), 5.0))
-        val sharpBlobs = StarImageDetector.detectStars(argbPixels, width, height, maxStars = 420, softFocusMode = false)
-        val pass1 = solveFromDetections(sharpBlobs, width, height, exifHorizontalFovDeg, fovOption, onProgress)
+        val sharpBlobs = StarImageDetector.detectStars(argbPixels, width, height, maxStars = 420, softFocusMode = false, checkActive = checkActive)
+        val pass1 = solveFromDetections(sharpBlobs, width, height, exifHorizontalFovDeg, fovOption, checkActive, onProgress)
         if (pass1.isSolved) return pass1
 
         onProgress?.invoke(SolveProgress(0.06f, "常规未命中，启动低对比度二次恢复...", emptyList(), 6.0))
-        val softBlobs = StarImageDetector.detectStars(argbPixels, width, height, maxStars = 360, softFocusMode = true)
-        val pass2 = solveFromDetections(softBlobs, width, height, exifHorizontalFovDeg, fovOption, onProgress)
+        val softBlobs = StarImageDetector.detectStars(argbPixels, width, height, maxStars = 360, softFocusMode = true, checkActive = checkActive)
+        val pass2 = solveFromDetections(softBlobs, width, height, exifHorizontalFovDeg, fovOption, checkActive, onProgress)
         if (pass2.isSolved) return pass2
 
         return if (softBlobs.size > sharpBlobs.size) pass2 else pass1
@@ -907,11 +914,13 @@ object StarPlateSolver {
         imageHeight: Int,
         exifHorizontalFovDeg: Double? = null,
         fovOption: FovRangeOption = FovRangeOption.AUTO,
+        checkActive: () -> Unit = {},
         onProgress: ((SolveProgress) -> Unit)? = null
     ): PhotoSolveResult {
+        checkActive()
         if (blobs.size < 4) {
             return failedResult(
-                blobs.size,
+                imageWidth, imageHeight, blobs.size,
                 "仅检测到 ${blobs.size} 个有效星点（已过滤云雾、模糊噪斑与亮线），至少需要 4 颗清晰恒星才能解算。"
             )
         }
@@ -953,6 +962,7 @@ object StarPlateSolver {
         val estDeepSec = if (willDeep) (if (deepNarrowReady) 6.5 else 9.0) else 0.0
 
         fun emitProgress(frac: Float, label: String, etaSec: Double, force: Boolean = false) {
+            checkActive()
             if (onProgress == null) return
             val now = System.currentTimeMillis()
             if (!force && now - lastEmitMs < 110L) return
@@ -967,10 +977,10 @@ object StarPlateSolver {
             )
         }
 
-        fun has99Lock(): Boolean {
-            return candidates.any { it.independentInliers >= minIndep && computeConfidencePercent(it.logOdds) >= 99 }
+        fun hasStrongMatch(): Boolean {
+            return candidates.any { it.independentInliers >= minIndep && it.logOdds >= EARLY_STOP_LOG_ODDS }
         }
-        var earlyStoppedAt99 = false
+        var stoppedEarly = false
 
         // ==================== STAGE A: Pure Bright-Star Wide/Standard Quad Index (FOV >= 22°, descending) ====================
         if (willWide) {
@@ -996,6 +1006,7 @@ object StarPlateSolver {
                 minQuadAng = 3.8f,
                 maxQuadAng = 62.0f,
                 scaleRelTol = if (isExplicitUserFov) 0.16f else 0.22f,
+                checkActive = checkActive,
                 onTrialProgress = { idx, total, curFov ->
                     val stFrac = idx.toFloat() / max(1, total).toFloat()
                     val elapsed = (System.currentTimeMillis() - tStart) / 1000.0
@@ -1009,16 +1020,16 @@ object StarPlateSolver {
             )
             candidates.addAll(wideCandidates)
             completedRanges.add("广角 $wideTag")
-            if (has99Lock()) {
-                earlyStoppedAt99 = true
-                emitProgress(0.95f, "已命中 99% 高置信度，提前结束遍历", 0.2, force = true)
+            if (hasStrongMatch()) {
+                stoppedEarly = true
+                emitProgress(0.95f, "星点匹配通过，提前结束搜索", 0.2, force = true)
             } else {
                 emitProgress(wideEnd, "已完成广角视场 $wideTag", estTeleSec + estDeepSec, force = true)
             }
         }
 
         // ==================== STAGE B: Narrow Telephoto Index (6°..27°, descending) ====================
-        if (willTele && !earlyStoppedAt99) {
+        if (willTele && !stoppedEarly) {
             val teleTrials = buildTeleTrialFovs(fovOption, exifHorizontalFovDeg, isExplicitUserFov)
             if (teleTrials.isNotEmpty()) {
                 traversedFovCount += teleTrials.size
@@ -1042,6 +1053,7 @@ object StarPlateSolver {
                     minQuadAng = 1.2f,
                     maxQuadAng = 14.0f,
                     scaleRelTol = if (isExplicitUserFov) 0.16f else 0.22f,
+                    checkActive = checkActive,
                     onTrialProgress = { idx, total, curFov ->
                         val stFrac = idx.toFloat() / max(1, total).toFloat()
                         val elapsed = (System.currentTimeMillis() - tStart) / 1000.0
@@ -1055,9 +1067,9 @@ object StarPlateSolver {
                 )
                 candidates.addAll(teleCandidates)
                 completedRanges.add("中长焦 $teleTag")
-                if (has99Lock()) {
-                    earlyStoppedAt99 = true
-                    emitProgress(0.95f, "已命中 99% 高置信度，提前结束遍历", 0.2, force = true)
+                if (hasStrongMatch()) {
+                    stoppedEarly = true
+                    emitProgress(0.95f, "星点匹配通过，提前结束搜索", 0.2, force = true)
                 } else {
                     emitProgress(teleEnd, "已完成中长焦视场 $teleTag", estDeepSec, force = true)
                 }
@@ -1066,12 +1078,12 @@ object StarPlateSolver {
 
         // Confirm a plausible long-lens solution against detections held out of
         // the initial fit before spending time on the much larger deep index.
-        val preliminary = if (!earlyStoppedAt99 && willDeep) evaluateMostProbableSolution(candidates, minIndep) else null
+        val preliminary = if (!stoppedEarly && willDeep) evaluateMostProbableSolution(candidates, minIndep) else null
         val confirmed = preliminary != null && preliminary.independentInliers >= 9 &&
             preliminary.logOdds >= 32.0 && preliminary.focalPx > imageWidth * 1.7 &&
             hasHeldOutSupport(preliminary, blobs, seeds, imageWidth, imageHeight)
         // ==================== STAGE B2: Deep Narrow-Field Tycho-2 Index (0°..9.5°, descending) ====================
-        if (willDeep && !earlyStoppedAt99 && !confirmed) {
+        if (willDeep && !stoppedEarly && !confirmed) {
             val deepTag = if (!isExplicitUserFov) {
                 "0°~6°"
             } else {
@@ -1080,7 +1092,9 @@ object StarPlateSolver {
             if (!deepNarrowReady) {
                 emitProgress(deepStart, "正在加载 Tycho-2 深空窄视场索引 ($deepTag)...", estDeepSec, force = true)
             }
+            checkActive()
             val idx = deepNarrowIndex
+            checkActive()
             val deepSeeds = StarImageDetector.selectUniformizedSeeds(blobs, imageWidth, imageHeight, maxSeeds = 24)
             val deepTrials: List<Double>
             val deepMinBound: Double
@@ -1114,6 +1128,7 @@ object StarPlateSolver {
                     trialFovDeg = trialFov,
                     minFovBound = deepMinBound,
                     maxFovBound = deepMaxBound,
+                    checkActive = checkActive,
                     onStageProgress = { stFrac ->
                         val overall = (ti + stFrac) / totalDeep.toFloat()
                         val elapsed = (System.currentTimeMillis() - tStart) / 1000.0
@@ -1123,22 +1138,22 @@ object StarPlateSolver {
                 )
                 if (deepSol != null) {
                     candidates.add(deepSol)
-                    if (has99Lock()) {
-                        earlyStoppedAt99 = true
-                        emitProgress(0.95f, "已命中 99% 高置信度，提前结束遍历", 0.2, force = true)
+                    if (hasStrongMatch()) {
+                        stoppedEarly = true
+                        emitProgress(0.95f, "星点匹配通过，提前结束搜索", 0.2, force = true)
                         break
                     }
                 }
             }
             completedRanges.add("深空 $deepTag")
-            if (!earlyStoppedAt99) {
+            if (!stoppedEarly) {
                 emitProgress(deepEnd, "已完成深空视场 $deepTag", 0.3, force = true)
             }
         }
 
         // ==================== STAGE C: 3-Star Spherical Triangle Fallback (> 22°, descending) ====================
         val prelimBest = evaluateMostProbableSolution(candidates, minIndep)
-        if (!earlyStoppedAt99 && (prelimBest == null || prelimBest.logOdds < 18.0) && maxAllowedFov >= 22.0) {
+        if (!stoppedEarly && (prelimBest == null || prelimBest.logOdds < 18.0) && maxAllowedFov >= 22.0) {
             val centerX = imageWidth * 0.5
             val centerY = imageHeight * 0.5
             val triTop = min(9, seeds.size)
@@ -1154,6 +1169,7 @@ object StarPlateSolver {
                 var triBest: CameraSolution? = null
                 for (i0 in 0 until triTop - 2) {
                     for (i1 in i0 + 1 until triTop - 1) {
+                        checkActive()
                         for (i2 in i1 + 1 until triTop) {
                             val pt = makeTriangle(camVecs, i0, i1, i2) ?: continue
                             for (ct in catalogTriangles) {
@@ -1194,7 +1210,7 @@ object StarPlateSolver {
                 "盲测已遍历全视场共 $traversedFovCount 个取值，但未达到安全置信阈值。若照片经过裁剪或对比度极低，可尝试手动指定焦段。"
             }
             return failedResult(
-                blobs.size,
+                imageWidth, imageHeight, blobs.size,
                 "检测到 ${blobs.size} 个有效星点，天球几何似然未达安全阈值。$hint"
             )
         }
@@ -1209,7 +1225,7 @@ object StarPlateSolver {
         )
         emitProgress(1.0f, "识别完成", 0.0, force = true)
         val evalPrefix = when {
-            earlyStoppedAt99 -> "已命中 99% 高置信度，提前结束遍历（视场 ${"%.1f°".format(result.horizontalFovDeg)}）· "
+            stoppedEarly -> "星点匹配通过，提前结束搜索（视场 ${"%.1f°".format(result.horizontalFovDeg)}）· "
             confirmed -> "独立星点复核通过，提前结束遍历 · "
             !isExplicitUserFov -> "盲测已遍历全视场（$traversedFovCount 档，评估 ${validCandidates.size} 个候选后择优，最可能视场 ${"%.1f°".format(result.horizontalFovDeg)}）· "
             else -> "已遍历【${fovOption.label}】全部 $traversedFovCount 档视场取值 · "
@@ -1374,6 +1390,7 @@ object StarPlateSolver {
         minQuadAng: Float,
         maxQuadAng: Float,
         scaleRelTol: Float,
+        checkActive: () -> Unit,
         onTrialProgress: ((Int, Int, Double) -> Unit)? = null
     ): List<CameraSolution> {
         val centerX = imageWidth * 0.5
@@ -1396,6 +1413,7 @@ object StarPlateSolver {
 
                 for (i0 in 0 until topN - 3) {
                     for (i1 in i0 + 1 until topN - 2) {
+                        checkActive()
                         for (i2 in i1 + 1 until topN - 1) {
                             for (i3 in i2 + 1 until topN) {
                                 val pq = computeCanonicalQuad(camVecs, i0, i1, i2, i3, minQuadAng, maxQuadAng) ?: continue
@@ -1449,19 +1467,19 @@ object StarPlateSolver {
                                         }
                                     }
                                 }
-                                if (bestForFov != null && computeConfidencePercent(bestForFov.logOdds) >= 99 && bestForFov.independentInliers >= 2) break
+                                if (bestForFov != null && bestForFov.logOdds >= EARLY_STOP_LOG_ODDS && bestForFov.independentInliers >= 2) break
                             }
-                            if (bestForFov != null && computeConfidencePercent(bestForFov.logOdds) >= 99 && bestForFov.independentInliers >= 2) break
+                            if (bestForFov != null && bestForFov.logOdds >= EARLY_STOP_LOG_ODDS && bestForFov.independentInliers >= 2) break
                         }
-                        if (bestForFov != null && computeConfidencePercent(bestForFov.logOdds) >= 99 && bestForFov.independentInliers >= 2) break
+                        if (bestForFov != null && bestForFov.logOdds >= EARLY_STOP_LOG_ODDS && bestForFov.independentInliers >= 2) break
                     }
-                    if (bestForFov != null && computeConfidencePercent(bestForFov.logOdds) >= 99 && bestForFov.independentInliers >= 2) break
+                    if (bestForFov != null && bestForFov.logOdds >= EARLY_STOP_LOG_ODDS && bestForFov.independentInliers >= 2) break
                 }
             }
 
             if (bestForFov != null) {
                 results.add(bestForFov)
-                if (computeConfidencePercent(bestForFov.logOdds) >= 99 && bestForFov.independentInliers >= 2) {
+                if (bestForFov.logOdds >= EARLY_STOP_LOG_ODDS && bestForFov.independentInliers >= 2) {
                     return results
                 }
             }
@@ -1575,6 +1593,7 @@ object StarPlateSolver {
         trialFovDeg: Double,
         minFovBound: Double,
         maxFovBound: Double,
+        checkActive: () -> Unit,
         onStageProgress: ((Float) -> Unit)? = null
     ): CameraSolution? {
         val centerX = imageWidth * 0.5
@@ -1587,7 +1606,7 @@ object StarPlateSolver {
 
         val totalQuadsOnePass = (topN.toLong() * (topN - 1) * (topN - 2) * (topN - 3) / 24L).coerceAtLeast(1L)
         for ((mIdx, mirrored) in listOf(false, true).withIndex()) {
-            if (mirrored && best != null && computeConfidencePercent(best.logOdds) >= 99 && best.independentInliers >= 2) break
+            if (mirrored && best != null && best.logOdds >= EARLY_STOP_LOG_ODDS && best.independentInliers >= 2) break
 
             val camVecs = Array(topN) { i ->
                 pixelToCamVec(seeds[i].x, seeds[i].y, centerX, centerY, focalPx, 0.0, mirrored)
@@ -1601,6 +1620,7 @@ object StarPlateSolver {
                 onStageProgress?.invoke(((mIdx + passFrac) * 0.5f).coerceIn(0f, 0.99f))
                 doneQuads += i0Quads
                 for (i1 in i0 + 1 until topN - 2) {
+                    checkActive()
                     for (i2 in i1 + 1 until topN - 1) {
                         for (i3 in i2 + 1 until topN) {
                             val pq = computeCanonicalQuad(camVecs, i0, i1, i2, i3, minAngleDeg = 0.28f, maxAngleDeg = 4.2f) ?: continue
@@ -1660,13 +1680,13 @@ object StarPlateSolver {
                                     }
                                 }
                             }
-                            if (best != null && computeConfidencePercent(best.logOdds) >= 99 && best.independentInliers >= 2) break
+                            if (best != null && best.logOdds >= EARLY_STOP_LOG_ODDS && best.independentInliers >= 2) break
                         }
-                        if (best != null && computeConfidencePercent(best.logOdds) >= 99 && best.independentInliers >= 2) break
+                        if (best != null && best.logOdds >= EARLY_STOP_LOG_ODDS && best.independentInliers >= 2) break
                     }
-                    if (best != null && computeConfidencePercent(best.logOdds) >= 99 && best.independentInliers >= 2) break
+                    if (best != null && best.logOdds >= EARLY_STOP_LOG_ODDS && best.independentInliers >= 2) break
                 }
-                if (best != null && computeConfidencePercent(best.logOdds) >= 99 && best.independentInliers >= 2) break
+                if (best != null && best.logOdds >= EARLY_STOP_LOG_ODDS && best.independentInliers >= 2) break
             }
         }
         return best
@@ -2071,13 +2091,13 @@ object StarPlateSolver {
 
         val namedCount = identified.count { it.star.hasTraditionalChineseName }
         val tycOnlyCount = identified.size - namedCount
-        val conf = computeConfidencePercent(solution.logOdds)
         val mainConsts = summary.take(5).joinToString("、") { "${it.first.nameZh}(${it.second}颗)" }
         val tycNote = if (tycOnlyCount > 0) "（含命名星 $namedCount 颗、Tycho-2 暗星 $tycOnlyCount 颗）" else ""
 
         return PhotoSolveResult(
             isSolved = true,
-            confidencePercent = conf,
+            imageWidth = imageWidth,
+            imageHeight = imageHeight,
             statusMessage = "共识别出 ${identified.size} 颗恒星$tycNote，分布在 ${summary.size} 个星座：$mainConsts",
             centerRaHours = centerRa,
             centerDecDeg = centerDec,
@@ -2091,14 +2111,14 @@ object StarPlateSolver {
         )
     }
 
-    private fun computeConfidencePercent(logOdds: Double): Int {
-        return (76 + min(23, (logOdds * 0.45).toInt())).coerceIn(78, 99)
-    }
+    // Internal search cutoff, independent of the residuals reported to the user.
+    private const val EARLY_STOP_LOG_ODDS = 23.0 / 0.45
 
-    private fun failedResult(blobCount: Int, msg: String): PhotoSolveResult {
+    private fun failedResult(imageWidth: Int, imageHeight: Int, blobCount: Int, msg: String): PhotoSolveResult {
         return PhotoSolveResult(
             isSolved = false,
-            confidencePercent = 0,
+            imageWidth = imageWidth,
+            imageHeight = imageHeight,
             statusMessage = msg,
             centerRaHours = 0.0,
             centerDecDeg = 0.0,

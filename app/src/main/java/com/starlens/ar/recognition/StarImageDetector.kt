@@ -43,12 +43,14 @@ object StarImageDetector {
         width: Int,
         height: Int,
         maxStars: Int = 360,
-        softFocusMode: Boolean = false
+        softFocusMode: Boolean = false,
+        checkActive: () -> Unit = {}
     ): List<DetectedStarBlob> {
         if (width < 48 || height < 48 || argbPixels.size < width * height) {
             return emptyList()
         }
 
+        checkActive()
         val total = width * height
         val rawLum = FloatArray(total)
         for (i in 0 until total) {
@@ -68,6 +70,7 @@ object StarImageDetector {
         val diffBuf = FloatArray(300)
 
         for (gy in 0 until gridRows) {
+            checkActive()
             val y0 = (gy * height) / gridRows
             val y1 = ((gy + 1) * height) / gridRows
             val stepY = max(1, (y1 - y0) / 14)
@@ -129,6 +132,7 @@ object StarImageDetector {
         if (!softFocusMode) {
             // Crisp 3x3 PSF matched kernel (center weight 6/16 so 1-2px stars retain strong contrast!)
             for (y in 1 until height - 1) {
+                if (y % 32 == 0) checkActive()
                 val rp = (y - 1) * width
                 val rc = y * width
                 val rn = (y + 1) * width
@@ -145,6 +149,7 @@ object StarImageDetector {
             // Emit each vertical result as soon as the fifth horizontal row is ready.
             val rows = Array(5) { FloatArray(width) }
             for (y in 0 until height) {
+                if (y % 32 == 0) checkActive()
                 val ro = y * width
                 val r4 = rows[y % 5]
                 for (x in 2 until width - 2) {
@@ -176,7 +181,8 @@ object StarImageDetector {
             gridRows = gridRows,
             width = width,
             height = height,
-            softFocusMode = softFocusMode
+            softFocusMode = softFocusMode,
+            checkActive = checkActive
         )
 
         // 3. Non-maximum suppression (small radius so close clusters like Pleiades keep individual stars!)
@@ -286,7 +292,8 @@ object StarImageDetector {
         gridRows: Int,
         width: Int,
         height: Int,
-        softFocusMode: Boolean
+        softFocusMode: Boolean,
+        checkActive: () -> Unit
     ): List<DetectedStarBlob> {
         val margin = 12
         val innerX = if (softFocusMode) ring8X else ring5X
@@ -309,6 +316,7 @@ object StarImageDetector {
         val minAbsProm = if (softFocusMode) 2.6f else 4.0f
 
         for (y in margin until height - margin) {
+            if (y % 16 == 0) checkActive()
             val gy = ((y * gridRows) / height).coerceIn(0, gridRows - 1)
             val rCurr = y * width
             for (x in margin until width - margin) {
